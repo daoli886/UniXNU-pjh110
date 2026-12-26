@@ -161,7 +161,7 @@ if not all(compiled) or has_extra or "___cxa_pure_virtual" in compiled:
 
 all_names = list(dict.fromkeys(compiled + ref_methods))
 demangled = subprocess.check_output(
-    ["xcrun", "c++filt"], input="\n".join(n[1:] for n in all_names) + "\n", text=True
+    ["xcrun", "c++filt", "-n"], input="\n".join(n[1:] for n in all_names) + "\n", text=True
 ).splitlines()
 readable = dict(zip(all_names, demangled))
 overrides = 0
@@ -171,9 +171,13 @@ for slot, (expected, actual) in enumerate(zip(ref_methods, compiled)):
         if not own:
             raise SystemExit(f"MtkUfsBlock missing required pure virtual override at slot {slot}")
     elif actual != expected:
-        if not own or (slot not in (0, 1) and readable[actual].split("::", 1)[1] != readable[expected].split("::", 1)[1]):
+        act_name = readable[actual]
+        exp_name = readable[expected]
+        act_member = act_name.split("::", 1)[1] if "::" in act_name else act_name
+        exp_member = exp_name.split("::", 1)[1] if "::" in exp_name else exp_name
+        if not own or (slot not in (0, 1) and act_member != exp_member):
             raise SystemExit(
-                f"MtkUfsBlock vtable mismatch at slot {slot}: expected {readable[expected]}, got {readable[actual]}"
+                f"MtkUfsBlock vtable mismatch at slot {slot}: expected {exp_name} ({expected}), got {act_name} ({actual})"
             )
     overrides += int(own)
 
