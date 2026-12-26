@@ -21,10 +21,11 @@ concurrency:
 
 jobs:
   build-kernel:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 120
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Checkout UniXNU-pjh110
         uses: actions/checkout@v4
@@ -42,7 +43,7 @@ jobs:
       - name: Select Xcode with iphoneos SDK
         run: |
           XCODE_DEV=""
-          for app in /Applications/Xcode.app /Applications/Xcode_*.app; do
+          for app in /Applications/Xcode_26.*.app /Applications/Xcode.app /Applications/Xcode_*.app; do
             if [ -d "$app/Contents/Developer" ]; then
               if DEVELOPER_DIR="$app/Contents/Developer" xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
                 XCODE_DEV="$app/Contents/Developer"
