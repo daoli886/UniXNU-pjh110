@@ -185,7 +185,7 @@ limits = ["Upstream unixnu build payload creates a 512-byte-sector FAT image; PJ
 next_action = ["Rebuild with mt6896-console-dsi-pstore.patch, repack to 4K FAT16, and verify on live PJH110 hardware."]
 evidence = [
   { kind = "source", reference = "patches/xnu/series", result = "Patch series selecting iPadOS 17.7.11 XnuPrelink patches." },
-  { kind = "build", reference = "github-actions:51885990070", result = "Green macos-15-intel build producing prelinked kernel.macho (51,965,952 B), hardware.dtb (1,562 B), and 60 MiB payload.img." },
+  { kind = "host", reference = "github-actions:51885990070", result = "Green macos-15-intel build producing prelinked kernel.macho (51,965,952 B), hardware.dtb (1,562 B), and 60 MiB payload.img." },
 ]
 
 [[area]]
