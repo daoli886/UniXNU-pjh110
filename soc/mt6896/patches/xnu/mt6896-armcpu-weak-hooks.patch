@@ -1,0 +1,32 @@
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -1302,5 +1302,28 @@
+ 		/* Map the page into the kernel space */
+ 		sleepTokenBuffer = ml_io_map(((vm_offset_t const *)prop)[0], ((vm_size_t const *)prop)[1]);
+ 	}
+ }
+ #endif
++
++/* Weak default definitions for UniXNU/ArmCpu optional platform/display/GPU hooks
++ * when linking static xnu-10063 without board sleep/GPU drivers. */
++extern void (*arm64_platform_sleep_hook)(boolean_t boot_cpu);
++extern boolean_t (*arm64_platform_idle_enter_hook)(void *cpu_id, boolean_t no_local_timer,
++    boolean_t (*migrate_local_timers)(void));
++extern void (*arm64_platform_idle_resume_hook)(void *cpu_id);
++extern volatile uint32_t native_legacy_panel_off;
++extern volatile uint32_t native_external_display_active;
++extern volatile uint32_t sheng_system_sleeping;
++extern bool sheng_sched_has_active_gpu_render(void);
++
++__attribute__((weak)) void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
++__attribute__((weak)) boolean_t (*arm64_platform_idle_enter_hook)(void *cpu_id, boolean_t no_local_timer,
++    boolean_t (*migrate_local_timers)(void)) = NULL;
++__attribute__((weak)) void (*arm64_platform_idle_resume_hook)(void *cpu_id) = NULL;
++__attribute__((weak)) volatile uint32_t native_legacy_panel_off = 0;
++__attribute__((weak)) volatile uint32_t native_external_display_active = 0;
++__attribute__((weak)) volatile uint32_t sheng_system_sleeping = 0;
++__attribute__((weak)) bool
++sheng_sched_has_active_gpu_render(void)
++{
++	return false;
++}

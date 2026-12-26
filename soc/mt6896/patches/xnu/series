@@ -1,1 +1,2 @@
-# MT6896 SoC XNU patches (reserved for MT6896 DSI 0x2C command-mode display & USB bring-up)
+# MT6896 SoC XNU patches
+mt6896-armcpu-weak-hooks.patch
