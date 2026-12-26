@@ -35,4 +35,10 @@
         redistributor-stride = <0 0x20000>;
         unixnu,adt-name = "intc";
     };
+
+    ufshc: ufshc@112b0000 {
+        compatible = "mediatek,mt6896-ufshc", "jedec,ufs-2.0";
+        reg = <0 0x112b0000 0 0x3000>, <0 0x112a0000 0 0x10000>;
+        reg-names = "ufs_hci", "ufs_mphy";
+    };
 };

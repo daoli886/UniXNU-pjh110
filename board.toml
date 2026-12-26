@@ -35,6 +35,7 @@ archives = [
   "build-software-aes-bindings.py",
   "build-mockfs-fixture.py",
   "build-libpthread-kernel.py",
+  "device:scripts/build-mt6896-ufs.py",
 ]
 
 [device_tree]

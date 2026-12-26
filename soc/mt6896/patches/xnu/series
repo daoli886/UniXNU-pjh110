@@ -3,4 +3,6 @@ mt6896-armcpu-weak-hooks.patch
 mt6896-console-dsi-pstore.patch
 mt6896-panic-log-dt.patch
 mt6896-wdt-disable.patch
-mt6896-usb-ep0-log.patch
+# Disabled: polled EP0 USB timed out after enumeration on multi-core root-wait;
+# keep kernel idle clean and use DSI console + Skyward pstore instead.
+# mt6896-usb-ep0-log.patch
