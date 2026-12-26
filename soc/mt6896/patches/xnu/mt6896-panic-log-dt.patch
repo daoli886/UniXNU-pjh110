@@ -1,0 +1,14 @@
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -99,6 +99,11 @@
+ 
+ void PE_slide_devicetree(vm_offset_t);
+ 
++/* MT6896 has no RAM at BCM2837's hardcoded panic-log PA (0x3c0fc000, below DRAM
++ * base 0x40000000); reading its magic faults in PE_create_console(). Use the DT
++ * pram lookup path instead (returns safely when /pram is absent). */
++#undef PLATFORM_PANIC_LOG_PADDR
++#undef PLATFORM_PANIC_LOG_SIZE
+ static void
+ check_for_panic_log(void)
+ {
