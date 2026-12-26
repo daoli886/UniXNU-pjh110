@@ -1,6 +1,6 @@
 # UniXNU-pjh110
 
-OPPO Reno11 5G（`PJH110`，联发科 MT6896 / 天玑 8200，12 GiB LPDDR5）的 UniXNU Format 2 设备仓库。
+OPPO Reno11 5G（`PJH110`，联发科 MT6896 / 天玑 8200）的 UniXNU Format 2 设备仓库。
 
 ## 目标平台
 
