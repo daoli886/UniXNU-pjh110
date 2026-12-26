@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   build-kernel:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 120
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -55,6 +55,17 @@ jobs:
           echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+          if ! DEVELOPER_DIR="$XCODE_DEV" xcrun clang -Werror -Wno-unnecessary-virtual-specifier -x c -c /dev/null -o /dev/null 2>/dev/null; then
+            echo "Xcode clang < 26: stripping -Wno-unnecessary-virtual-specifier from UniXNU host driver scripts"
+            python3 - <<'PY'
+          from pathlib import Path
+          for p in Path("UniXNU/scripts").rglob("*.py"):
+              t = p.read_text(encoding="utf-8", errors="ignore")
+              if "-Wno-unnecessary-virtual-specifier" in t:
+                  p.write_text(t.replace("'-Wno-unnecessary-virtual-specifier', ", "").replace('"-Wno-unnecessary-virtual-specifier", ', ""), encoding="utf-8")
+                  print(f"patched {p}")
+          PY
+          fi
 
       - name: Install build tools
         run: |
