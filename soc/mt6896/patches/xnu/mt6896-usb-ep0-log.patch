@@ -1,0 +1,640 @@
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -799,6 +799,587 @@
+ 	mt6896_pstore_write_byte((uint8_t)c);
+ }
+ 
++/* MT6896 MTU3 EP0 PIO live USB log channel (ported from verified YukinoXNU usb_log.c).
++ * Polled only: no DMA, no USB interrupts, no queues. Uses ml_io_map for all MMIO. */
++#define XU_MAC_BASE      0x11201000ULL
++#define XU_IPPC_BASE     0x11203E00ULL
++#define XU_PHY2_BASE     0x11E40000ULL
++#define XU_WDT_BASE      0x1C007000ULL
++#define XU_PSTORE_RAW_PA 0x48090000ULL
++#define XU_PSTORE_RAW_SZ 0xE0000U
++#define XU_PSTORE_CON_SZ 0x40000U
++
++#define XU_EP0      0x100U
++#define XU_FIFO     0x300U
++#define XU_EPISR    0x80U
++#define XU_POWER    0x2404U
++#define XU_COMMON   0x241CU
++#define XU_CONFIG   0x800U
++#define XU_DEV_CONF 0x800U
++
++#define XU_U_SETUP     (1U << 17)
++#define XU_U_RX        (1U << 16)
++#define XU_U_TX        (1U << 18)
++#define XU_U_DATAEND   (1U << 19)
++#define XU_U_DPHTX     (1U << 20)
++#define XU_U_SENTSTALL (1U << 22)
++#define XU_U_FIFOFULL  (1U << 23)
++#define XU_U_STALL     (1U << 25)
++#define XU_U_W1C       (XU_U_RX | XU_U_SETUP | XU_U_SENTSTALL)
++#define XU_EP0_ISR_BIT (1U << 0)
++#define XU_SETUPEND_ISR_BIT (1U << 16)
++
++#define XU_LOG_REQ        0x46U
++#define XU_LOG_FRAME      64U
++#define XU_LOG_BATCH_REQ  0x47U
++#define XU_LOG_BATCH_FRAME 4096U
++#define XU_LOG_MAGIC      0x474F4C58U
++#define XU_REBOOT_REQ     0x48U
++#define XU_REBOOT_MAGIC   0x5242U
++#define XU_PSTORE_READ_REQ 0x49U
++#define XU_PSTORE_MAGIC   0x54535058U
++
++#define XU_RING_SIZE (64U * 1024U)
++
++static volatile uint8_t *xu_mac = NULL;
++static volatile uint8_t *xu_ippc = NULL;
++static volatile uint8_t *xu_phy = NULL;
++static volatile uint8_t *xu_raw_pstore = NULL;
++static volatile uint32_t *xu_wdt = NULL;
++static int xu_ready = 0;
++static int xu_configured = 0;
++static int xu_reboot_requested = 0;
++
++static char xu_ring[XU_RING_SIZE];
++static uint64_t xu_ring_total = 0;
++static uint32_t xu_ring_lock = 0;
++static uint32_t xu_poll_lock = 0;
++static uint8_t xu_control[XU_LOG_BATCH_FRAME];
++static unsigned xu_transferred, xu_wanted, xu_in_length;
++static enum { XU_IDLE, XU_SEND, XU_SEND_END } xu_phase;
++
++static uint64_t xu_ticks(void) {
++    uint64_t v;
++    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(v));
++    return v;
++}
++static uint64_t xu_freq(void) {
++    uint64_t f;
++    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
++    return f ? f : 13000000ULL;
++}
++static void xu_delay_us(unsigned us) {
++    uint64_t end = xu_ticks() + xu_freq() * us / 1000000ULL;
++    while (xu_ticks() < end) { __asm__ volatile("yield"); }
++}
++static void xu_spin_ms(unsigned ms) {
++    xu_delay_us(ms * 1000U);
++}
++
++static uint32_t xu_rr(unsigned off) {
++    return *(volatile uint32_t *)(xu_mac + off);
++}
++static void xu_wr(unsigned off, uint32_t val) {
++    *(volatile uint32_t *)(xu_mac + off) = val;
++    __asm__ volatile("dsb sy" ::: "memory");
++}
++static uint32_t xu_epcsr(void) {
++    return xu_rr(XU_EP0) & ~XU_U_W1C;
++}
++static unsigned xu_u16(const uint8_t *p) {
++    return p[0] | ((unsigned)p[1] << 8);
++}
++static void xu_fifo_read(uint8_t *p, unsigned count) {
++    while (count) {
++        uint32_t value = xu_rr(XU_FIFO);
++        unsigned chunk = count < 4 ? count : 4;
++        for (unsigned i = 0; i < chunk; ++i) {
++            p[i] = (uint8_t)(value >> (8 * i));
++        }
++        p += chunk;
++        count -= chunk;
++    }
++}
++static void xu_fifo_write(const uint8_t *p, unsigned count) {
++    volatile uint8_t *f = xu_mac + XU_FIFO;
++    while (count >= 4) {
++        xu_wr(XU_FIFO, (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
++        p += 4;
++        count -= 4;
++    }
++    if (count >= 2) {
++        *(volatile uint16_t *)f = (uint16_t)(p[0] | ((unsigned)p[1] << 8));
++        p += 2;
++        count -= 2;
++    }
++    if (count) {
++        *(volatile uint8_t *)f = *p;
++    }
++    __asm__ volatile("dsb sy" ::: "memory");
++}
++static void xu_transmit(void) {
++    if (xu_rr(XU_EP0) & (XU_U_TX | XU_U_FIFOFULL)) {
++        return;
++    }
++    unsigned count = xu_in_length - xu_transferred;
++    if (count > 64) {
++        count = 64;
++    }
++    uint8_t chunk[64];
++    for (unsigned i = 0; i < count; ++i) {
++        chunk[i] = xu_control[xu_transferred + i];
++    }
++    if (count) {
++        xu_fifo_write(chunk, count);
++    }
++    xu_transferred += count;
++    xu_phase = (count < 64 || (xu_transferred == xu_in_length && xu_in_length == xu_wanted)) ? XU_SEND_END : XU_SEND;
++    xu_wr(XU_EP0, xu_epcsr() | XU_U_TX);
++}
++static void xu_stall(unsigned ready_bit) {
++    xu_wr(XU_EP0, xu_epcsr() | XU_U_STALL | ready_bit);
++    xu_phase = XU_IDLE;
++}
++
++static void xu_puts_n(const char *text, unsigned n) {
++    while (__atomic_exchange_n(&xu_ring_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {
++        __asm__ volatile("yield");
++    }
++    for (unsigned i = 0; i < n; ++i) {
++        uint64_t idx = xu_ring_total % XU_RING_SIZE;
++        xu_ring[idx] = text[i];
++        xu_ring_total = (xu_ring_total == 0xFFFFFFFFFFFFFFFFULL) ? 0xFFFFFFFFFFFFFFFFULL : xu_ring_total + 1U;
++    }
++    __atomic_store_n(&xu_ring_lock, 0U, __ATOMIC_RELEASE);
++}
++
++static void xu_log_hex(const char *label, uint64_t value) {
++    char buf[64];
++    unsigned n = 0;
++    while (label[n] && n < 40) { buf[n] = label[n]; n++; }
++    const char *eq = "=0x";
++    for (int i = 0; eq[i]; ++i) { buf[n++] = eq[i]; }
++    for (int i = 15; i >= 0; --i) {
++        unsigned d = (unsigned)(value >> (i * 4)) & 0xF;
++        buf[n++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
++    }
++    buf[n++] = '\n';
++    xu_puts_n(buf, n);
++}
++
++static unsigned xu_string_descriptor(unsigned index) {
++    static const char strings[][24] = { "", "MT6896", "UniXNU XNU log", "YXLKLOG1" };
++    if (index == 0) {
++        xu_control[0] = 4; xu_control[1] = 3; xu_control[2] = 9; xu_control[3] = 4;
++        return 4;
++    }
++    if (index >= 4) {
++        return 0;
++    }
++    unsigned count = 2;
++    for (const char *p = strings[index]; *p && count < 126; ++p) {
++        xu_control[count++] = (uint8_t)*p;
++        xu_control[count++] = 0;
++    }
++    xu_control[0] = (uint8_t)count;
++    xu_control[1] = 3;
++    return count;
++}
++
++static uint32_t xu_pstore_sig_ok(uint32_t sig) {
++    uint32_t diff = sig ^ 0x43474244U;
++    unsigned bits = 0;
++    while (diff) { diff &= diff - 1U; ++bits; }
++    return bits <= 2U;
++}
++
++static int xu_pstore_read(uint32_t mode, uint32_t offset, uint32_t capacity) {
++    uint32_t max_payload = capacity > 24 ? capacity - 24 : 0;
++    uint32_t actual = 0, count = 0, total = 0, flags = 0;
++    __asm__ volatile("dsb sy" ::: "memory");
++    volatile uint8_t *con = (volatile uint8_t *)mt6896_pstore_base;
++    if (mode == 0) {
++        if (mt6896_pstore_base == NULL) {
++            flags = 4U;
++        } else {
++            volatile uint32_t *hdr = (volatile uint32_t *)(con);
++            uint32_t sig = hdr[0], start = hdr[1], size = hdr[2];
++            uint32_t cap = XU_PSTORE_CON_SZ - 12U;
++            if (xu_pstore_sig_ok(sig) && size <= cap && start <= size && start < cap) {
++                flags = 1U;
++                if (sig != 0x43474244U) { flags |= 8U; }
++                uint32_t base = 0;
++                if (size == cap && start > 0) { flags |= 2U; base = start; }
++                total = size;
++                actual = offset > total ? total : offset;
++                count = total - actual;
++                if (count > max_payload) { count = max_payload; }
++                const volatile uint8_t *data = con + 12U;
++                for (uint32_t i = 0; i < count; ++i) {
++                    uint32_t idx = base + actual + i;
++                    if (idx >= cap) { idx -= cap; }
++                    xu_control[24U + i] = data[idx];
++                }
++            } else if (sig || start || size) {
++                flags = 4U;
++            }
++        }
++    } else if (mode == 1 && xu_raw_pstore != NULL) {
++        flags = 1U;
++        total = XU_PSTORE_RAW_SZ;
++        actual = offset > total ? total : offset;
++        count = total - actual;
++        if (count > max_payload) { count = max_payload; }
++        for (uint32_t i = 0; i < count; ++i) {
++            xu_control[24U + i] = xu_raw_pstore[actual + i];
++        }
++    } else {
++        flags = 4U;
++    }
++    uint32_t fields[6] = {
++        XU_PSTORE_MAGIC, (1U << 16) | (mode & 0xffffU), actual, actual + count, total, flags
++    };
++    for (unsigned i = 0; i < 6; ++i) {
++        xu_control[i * 4 + 0] = (uint8_t)fields[i];
++        xu_control[i * 4 + 1] = (uint8_t)(fields[i] >> 8);
++        xu_control[i * 4 + 2] = (uint8_t)(fields[i] >> 16);
++        xu_control[i * 4 + 3] = (uint8_t)(fields[i] >> 24);
++    }
++    return (int)(24U + count);
++}
++
++static int xu_log_read(uint32_t cursor, uint32_t capacity) {
++    uint64_t cur = cursor;
++    uint64_t total64 = __atomic_load_n(&xu_ring_total, __ATOMIC_ACQUIRE);
++    uint32_t total = (uint32_t)total64;
++    uint64_t earliest = total64 > XU_RING_SIZE ? total64 - XU_RING_SIZE : 0;
++    if (cur > total64) { cur = total64; }
++    if (cur < earliest) { cur = earliest; }
++    uint64_t count = total64 - cur;
++    if (count > (uint64_t)(capacity - 24)) { count = capacity - 24; }
++    uint32_t actual = (uint32_t)cur;
++    uint32_t pos = (uint32_t)(cur + count);
++    for (uint32_t i = 0; i < (uint32_t)count; ++i) {
++        xu_control[24U + i] = (uint8_t)xu_ring[(cur + i) % XU_RING_SIZE];
++    }
++    uint32_t flags = 0;
++    if (cursor > total) { flags |= 2; }
++    if (actual > cursor) { flags |= 1; }
++    uint32_t fields[6] = { XU_LOG_MAGIC, 1, actual, pos, total, flags };
++    for (unsigned i = 0; i < 6; ++i) {
++        xu_control[i * 4 + 0] = (uint8_t)fields[i];
++        xu_control[i * 4 + 1] = (uint8_t)(fields[i] >> 8);
++        xu_control[i * 4 + 2] = (uint8_t)(fields[i] >> 16);
++        xu_control[i * 4 + 3] = (uint8_t)(fields[i] >> 24);
++    }
++    return (int)(24U + (unsigned)count);
++}
++
++static void xu_send_descriptor(const uint8_t *source, unsigned count, unsigned length) {
++    for (unsigned i = 0; i < count; ++i) {
++        xu_control[i] = source[i];
++    }
++    if (!length) {
++        xu_wr(XU_EP0, xu_epcsr() | XU_U_SETUP | XU_U_DATAEND);
++        return;
++    }
++    xu_in_length = count < length ? count : length;
++    xu_wanted = xu_in_length;
++    xu_transferred = 0;
++    xu_wr(XU_EP0, xu_epcsr() | XU_U_SETUP | XU_U_DPHTX);
++    xu_phase = XU_SEND;
++    xu_transmit();
++}
++
++static void xu_poll_ep0(void) {
++    uint32_t events = xu_rr(XU_EPISR) & (XU_EP0_ISR_BIT | XU_SETUPEND_ISR_BIT);
++    if (events) {
++        xu_wr(XU_EPISR, events);
++    }
++    uint32_t csr = xu_rr(XU_EP0);
++    if (events & XU_SETUPEND_ISR_BIT) {
++        xu_phase = XU_IDLE;
++    }
++    if (csr & XU_U_SENTSTALL) {
++        xu_wr(XU_EP0, (csr & ~(XU_U_W1C | XU_U_STALL)) | XU_U_SENTSTALL);
++        xu_phase = XU_IDLE;
++        csr = xu_rr(XU_EP0);
++    }
++    if (csr & XU_U_SETUP) {
++        xu_phase = XU_IDLE;
++        xu_transferred = 0;
++        uint8_t setup[8];
++        xu_fifo_read(setup, 8);
++        unsigned type = setup[0], request = setup[1];
++        unsigned value = xu_u16(setup + 2), index = xu_u16(setup + 4), length = xu_u16(setup + 6);
++
++        if (type == 0 && request == 5 && !length) {
++            uint32_t conf = xu_rr(XU_DEV_CONF);
++            conf = (conf & ~(0x7fU << 24)) | ((value & 0x7fU) << 24);
++            xu_wr(XU_DEV_CONF, conf);
++            xu_wr(XU_EP0, (xu_epcsr() & ~XU_U_DPHTX) | XU_U_SETUP | XU_U_DATAEND);
++            return;
++        }
++        if (type == 0x40 && request == XU_REBOOT_REQ && value == XU_REBOOT_MAGIC && !index && !length) {
++            xu_reboot_requested = 1;
++            xu_wr(XU_EP0, (xu_epcsr() & ~XU_U_DPHTX) | XU_U_SETUP | XU_U_DATAEND);
++            return;
++        }
++        if (type == 0xc0 && request == XU_PSTORE_READ_REQ && length >= XU_LOG_FRAME && length <= XU_LOG_BATCH_FRAME) {
++            uint32_t mode = (index >> 12) & 0xfU;
++            uint32_t offset = (((uint32_t)(index & 0x0fffU)) << 16) | (uint32_t)value;
++            int got = xu_pstore_read(mode, offset, length);
++            if (got > 0) {
++                xu_in_length = (unsigned)got < length ? (unsigned)got : length;
++                xu_wanted = length;
++                xu_transferred = 0;
++                xu_wr(XU_EP0, xu_epcsr() | XU_U_SETUP | XU_U_DPHTX);
++                xu_phase = XU_SEND;
++                xu_transmit();
++                return;
++            }
++        }
++        if (type == 0xc0 && request == XU_LOG_REQ && length == XU_LOG_FRAME) {
++            uint32_t cursor = ((uint32_t)index << 16) | (uint32_t)value;
++            int got = xu_log_read(cursor, XU_LOG_FRAME);
++            if (got > 0) {
++                xu_in_length = (unsigned)got < length ? (unsigned)got : length;
++                xu_wanted = xu_in_length;
++                xu_transferred = 0;
++                xu_wr(XU_EP0, xu_epcsr() | XU_U_SETUP | XU_U_DPHTX);
++                xu_phase = XU_SEND;
++                xu_transmit();
++                return;
++            }
++        }
++        if (type == 0xc0 && request == XU_LOG_BATCH_REQ && length == XU_LOG_BATCH_FRAME) {
++            uint32_t cursor = ((uint32_t)index << 16) | (uint32_t)value;
++            int got = xu_log_read(cursor, XU_LOG_BATCH_FRAME);
++            if (got > 0) {
++                xu_in_length = (unsigned)got < length ? (unsigned)got : length;
++                xu_wanted = length;
++                xu_transferred = 0;
++                xu_wr(XU_EP0, xu_epcsr() | XU_U_SETUP | XU_U_DPHTX);
++                xu_phase = XU_SEND;
++                xu_transmit();
++                return;
++            }
++        }
++
++        static const uint8_t dev[] = { 18, 1, 0, 2, 0, 0, 0, 64, 9, 0x12, 1, 0, 0, 1, 1, 2, 3, 1 };
++        static const uint8_t cfg[] = { 9, 2, 18, 0, 1, 1, 0, 0x80, 250, 9, 4, 0, 0, 0, 0xff, 0, 0, 0 };
++        static const uint8_t qualifier[] = { 10, 6, 0, 2, 0, 0, 0, 64, 1, 0 };
++
++        if (type == 0x80 && request == 6) {
++            if (value == 0x100 && !index) {
++                xu_send_descriptor(dev, sizeof(dev), length);
++            } else if (value == 0x200 && !index) {
++                xu_send_descriptor(cfg, sizeof(cfg), length);
++            } else if ((value >> 8) == 3) {
++                unsigned count = xu_string_descriptor(value & 255);
++                if (!count) { xu_stall(XU_U_SETUP); return; }
++                xu_send_descriptor(xu_control, count, length);
++            } else if (value == 0x600 && !index) {
++                xu_send_descriptor(qualifier, sizeof(qualifier), length);
++            } else if (value == 0x700 && !index) {
++                uint8_t other[sizeof(cfg)];
++                for (unsigned i = 0; i < sizeof(cfg); ++i) { other[i] = cfg[i]; }
++                other[1] = 7;
++                xu_send_descriptor(other, sizeof(other), length);
++            } else {
++                xu_stall(XU_U_SETUP);
++            }
++            return;
++        }
++        if (type == 0 && request == 9 && !length) {
++            xu_configured = value;
++            xu_wr(XU_EP0, xu_epcsr() | XU_U_SETUP | XU_U_DATAEND);
++            return;
++        }
++        if (type == 0x80 && request == 8 && (length == 1 || length == 2) && !value && !index) {
++            xu_control[0] = (uint8_t)xu_configured; xu_control[1] = 0;
++            xu_send_descriptor(xu_control, length, length);
++            return;
++        }
++        if (type == 0x81 && request == 10 && length == 1 && !value && !index) {
++            xu_control[0] = 0;
++            xu_send_descriptor(xu_control, 1, length);
++            return;
++        }
++        if ((type == 0x80 || type == 0x81) && request == 0 && length == 2 && !value && !index) {
++            xu_control[0] = xu_control[1] = 0;
++            xu_send_descriptor(xu_control, 2, length);
++            return;
++        }
++        if (type == 1 && request == 11 && !length) {
++            xu_wr(XU_EP0, xu_epcsr() | XU_U_SETUP | XU_U_DATAEND);
++            return;
++        }
++        xu_wr(XU_EP0, xu_epcsr() | XU_U_SETUP | XU_U_DATAEND);
++        return;
++    }
++    if (xu_phase == XU_SEND || xu_phase == XU_SEND_END) {
++        if (csr & (XU_U_TX | XU_U_FIFOFULL)) {
++            return;
++        }
++        if (xu_phase == XU_SEND_END) {
++            xu_wr(XU_EP0, (xu_epcsr() & ~XU_U_TX) | XU_U_DATAEND);
++            xu_phase = XU_IDLE;
++        } else {
++            xu_transmit();
++        }
++    }
++}
++
++void mt6896_usb_poll(void) {
++    if (!xu_ready) {
++        return;
++    }
++    if (__atomic_exchange_n(&xu_poll_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {
++        return;
++    }
++    static uint64_t last;
++    uint64_t now = xu_ticks();
++    uint64_t min_gap = (xu_phase == XU_IDLE) ? (xu_freq() / 5000ULL) : (xu_freq() / 50000ULL);
++    if (now - last < min_gap) {
++        __atomic_store_n(&xu_poll_lock, 0U, __ATOMIC_RELEASE);
++        return;
++    }
++    last = now;
++    uint32_t common = xu_rr(XU_COMMON);
++    if (common) {
++        xu_wr(XU_COMMON, common);
++    }
++    if (common & ((1U << 2) | (1U << 5))) {
++        xu_phase = XU_IDLE;
++        xu_configured = 0;
++        xu_transferred = 0;
++        xu_wr(XU_CONFIG, xu_rr(XU_CONFIG) & ~(0x7fU << 24));
++        xu_wr(XU_EP0, 64);
++        xu_wr(XU_EPISR, XU_EP0_ISR_BIT | XU_SETUPEND_ISR_BIT);
++        xu_wr(0x88, XU_EP0_ISR_BIT | XU_SETUPEND_ISR_BIT);
++    }
++    xu_poll_ep0();
++    __atomic_store_n(&xu_poll_lock, 0U, __ATOMIC_RELEASE);
++
++    if (xu_reboot_requested) {
++        xu_reboot_requested = 0;
++        if (xu_wdt != NULL) {
++            uint32_t ctrl = xu_wdt[0];
++            xu_wdt[0] = (ctrl & 0xDDFFFFB0U) | 0x2200004DU;
++            __asm__ volatile("dsb sy" ::: "memory");
++            xu_wdt[2] = 0x1971U;
++            __asm__ volatile("dsb sy" ::: "memory");
++        }
++        for (;;) { __asm__ volatile("wfe"); }
++    }
++}
++
++void mt6896_usb_console_write(const char *str, int size) {
++    if (!str || size <= 0) {
++        return;
++    }
++    xu_puts_n(str, (unsigned)size);
++    mt6896_usb_poll();
++}
++
++static void xu_phy_update(unsigned off, uint32_t mask, uint32_t bits) {
++    volatile uint32_t *a = (volatile uint32_t *)(xu_phy + off);
++    *a = (*a & mask) | bits;
++}
++static void xu_phy_power_on(void) {
++    xu_phy_update(0x344, 0xffffffffU, 0x20); xu_delay_us(250);
++    xu_phy_update(0x368, 0xffffffffU, 0x40000U);
++    xu_phy_update(0x368, 0xfffffff7U, 0);
++    xu_phy_update(0x368, 0xffffffffU, 0x8); xu_delay_us(30);
++    xu_phy_update(0x368, 0xfffbffffU, 0);
++    xu_phy_update(0x368, 0xfffffff7U, 0);
++    xu_phy_update(0x368, 0xfbffffffU, 0);
++    xu_phy_update(0x36c, 0xfffeffffU, 0);
++    xu_phy_update(0x320, 0xfffffcffU, 0);
++    xu_phy_update(0x368, 0xfffbffffU, 0);
++    xu_phy_update(0x368, 0xff41c30bU, 0);
++    xu_phy_update(0x318, 0xff7fffffU, 0);
++    xu_phy_update(0x318, 0xffffffffU, 0x100000U);
++    xu_phy_update(0x36c, 0xffffffcfU, 0x24);
++    xu_phy_update(0x300, 0xf8ffffffU, 0);
++    xu_phy_update(0x318, 0x3dffffffU, 0);
++    xu_phy_update(0x318, 0xffffffffU, 0x40000000U);
++    xu_delay_us(800);
++}
++static void xu_device_reset(void) {
++    volatile uint32_t *a = (volatile uint32_t *)(xu_ippc + 0x98);
++    *a = *a | 1U; xu_delay_us(1); *a = *a & ~1U;
++}
++
++static int xu_usb_start_once(void) {
++    volatile uint32_t *ippc32 = (volatile uint32_t *)xu_ippc;
++    ippc32[0x08 / 4] &= ~1U;
++    ippc32[0x30 / 4] &= ~(1U | 2U | 4U);
++    ippc32[0x50 / 4] = (ippc32[0x50 / 4] & ~(1U | 2U | 4U | (1U << 9))) | (1U << 7) | (1U << 11) | (1U << 12);
++    ippc32[0x50 / 4] &= ~(1U << 7);
++    __asm__ volatile("dsb sy" ::: "memory");
++    xu_spin_ms(2);
++
++    uint32_t clk0 = ippc32[0x10 / 4], clk1 = ippc32[0x14 / 4];
++    xu_log_hex("xu ippc clk", ((uint64_t)clk0 << 32) | clk1);
++
++    xu_phy_power_on();
++    xu_spin_ms(50);
++    xu_device_reset();
++    xu_spin_ms(20);
++
++    uint32_t info = xu_rr(0xc10);
++    xu_log_hex("xu usb mac info", info);
++    if (!(info & 31) || !((info >> 8) & 31)) {
++        xu_puts_n("xu usb: mac unavailable\n", 24);
++        return 0;
++    }
++
++    xu_wr(0x1800, xu_rr(0x1800) | (1U << 17) | (1U << 16));
++    xu_wr(0x2414, xu_rr(0x2414) | (1U << 4));
++    xu_wr(XU_POWER, xu_rr(XU_POWER) & ~(1U << 6));
++    xu_spin_ms(30);
++    xu_wr(0x141c, xu_rr(0x141c) & ~1U);
++    xu_wr(0x0c, 0xffffffffu);
++    xu_wr(0x8c, 0xffffffffu);
++    xu_wr(XU_CONFIG, xu_rr(XU_CONFIG) & ~(0x7fU << 24));
++    xu_wr(XU_EP0, 64);
++    xu_wr(XU_EPISR, 0x10001u);
++    xu_wr(XU_COMMON, 0xffffffffu);
++    xu_wr(0x88, 0x10001u);
++    xu_wr(0x2418, (1U << 2) | (1U << 5));
++
++    xu_wr(XU_POWER, xu_rr(XU_POWER) & ~(1U << 6));
++    xu_spin_ms(60);
++    xu_wr(XU_POWER, xu_rr(XU_POWER) | (1U << 6) | (1U << 5) | 1U);
++
++    xu_phase = XU_IDLE;
++    xu_configured = 0;
++    xu_ready = 1;
++    xu_puts_n("xu usb log ready\n", 17);
++    return 1;
++}
++
++static void mt6896_usb_log_init(void) {
++    if (xu_ready) {
++        return;
++    }
++    xu_mac = (volatile uint8_t *)ml_io_map(XU_MAC_BASE, 0x3000U);
++    xu_ippc = (volatile uint8_t *)ml_io_map(XU_IPPC_BASE, 0x200U);
++    xu_phy = (volatile uint8_t *)ml_io_map(XU_PHY2_BASE, 0x400U);
++    xu_raw_pstore = (volatile uint8_t *)ml_io_map(XU_PSTORE_RAW_PA, XU_PSTORE_RAW_SZ);
++    xu_wdt = (volatile uint32_t *)ml_io_map(XU_WDT_BASE, 0x1000U);
++    if (!xu_mac || !xu_ippc || !xu_phy) {
++        xu_puts_n("xu usb: ml_io_map failed\n", 25);
++        return;
++    }
++    for (unsigned attempt = 0; attempt < 3 && !xu_ready; ++attempt) {
++        if (attempt) { xu_spin_ms(250); }
++        xu_usb_start_once();
++    }
++}
++
+ static void
+ mt6896_pstore_init(void)
+ {
+@@ -831,6 +1412,7 @@
+ 			*size  = 0U;
+ 			*sig   = MT6896_PSTORE_SIG;
+ 			__asm__ volatile ("dsb sy" ::: "memory");
++			mt6896_usb_log_init();
+ 			mt6896_pstore_reset_done = true;
+ 			const char *banner = "\n[MT6896] UniXNU pstore serial active\n";
+ 			while (*banner != '\0') {
+
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -521,8 +521,11 @@
+  * @param size The number of characters in `str` to print.
+  */
+ void
++extern void mt6896_usb_console_write(const char *str, int size);
++
+ console_write(char *str, int size)
+ {
++	if (str != NULL && size > 0) { mt6896_usb_console_write(str, size); }
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}
+@@ -608,6 +611,7 @@
+ void
+ console_write_unbuffered(char c)
+ {
++	mt6896_usb_console_write(&c, 1);
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}
+
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -487,6 +487,7 @@
+  *	Routine:	cpu_idle
+  *	Function:
+  */
++extern void mt6896_usb_poll(void);
+ void __attribute__((noreturn))
+ cpu_idle(void)
+ {
+@@ -599,6 +600,7 @@
+ 		// <rdar://problem/15827409> CPU1 Stuck in WFIWT Because of MMU Prefetch
+ 		typhoon_prepare_for_wfi();
+ #endif
++		mt6896_usb_poll();
+ 		__builtin_arm_dsb(DSB_SY);
+ #if HAS_RETENTION_STATE
+ 		arm64_retention_wfi();
