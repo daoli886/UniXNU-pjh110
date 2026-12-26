@@ -94,6 +94,16 @@ jobs:
             command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 1; }
           done
 
+      - name: Cache UniXNU feeds and IPSW chunks
+        uses: actions/cache@v4
+        with:
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/ipsw
+          key: unixnu-feeds-ipados17-${{ inputs.unixnu_ref || 'ccd2dc1b' }}
+          restore-keys: |
+            unixnu-feeds-ipados17-
+
       - name: Configure and fetch UniXNU sources
         run: |
           python3 UniXNU/unixnu defconfig pjh110_defconfig -D device
