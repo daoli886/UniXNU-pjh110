@@ -44,12 +44,12 @@ include_dirs = ["soc:dts"]
 [payload]
 volume = "PJH110ESP"
 size_mib = 60
-loader = "files"
+loader = "firmware"
 title = "UniXNU - OPPO Reno11 (PJH110)"
 kernel_args = [
   "-v",
-  "serial=3",
   "debug=0x14e",
+  "-enable_kprintf_spam",
   "-no_slto_panic",
   "smp=1",
   "armcpu-self-ipi=1",

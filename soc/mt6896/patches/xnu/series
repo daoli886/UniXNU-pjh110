@@ -1,2 +1,3 @@
 # MT6896 SoC XNU patches
 mt6896-armcpu-weak-hooks.patch
+mt6896-console-dsi-pstore.patch

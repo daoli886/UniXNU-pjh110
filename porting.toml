@@ -87,17 +87,19 @@ evidence = []
 
 [[area]]
 id = "display"
-status = "planned"
+status = "implemented"
 components = []
-paths = ["scripts/make-pjh110-adt.py"]
+paths = ["soc/mt6896/patches/xnu/mt6896-console-dsi-pstore.patch", "scripts/make-pjh110-adt.py"]
 inputs = ["1080x2412 AMOLED command-mode panel (stride 4352 B, 1088 px, ARGB8888/RGBX at 0xFE1A0000) driven by MT6896 dual-pipe OVL0+OVL2+RDMA0 (left 540 px) + OVL3_2L+OVL1+RDMA2 (right 540 px) + DSC0 + MUTEX0/1 + DSI0 (0x2C)."]
-configuration = ["UEFI SimpleFbDxe initializes the dual-pipe display path and hands off 0xFE1A0000; XNU-side command-mode DSI 0x2C flush driver pending."]
-procedure = ["Keep UEFI dual-pipe configuration alive across ExitBootServices; implement XNU DSI 0x2C flush callback and GopFramebuffer integration."]
-findings = ["MT6896 command-mode OLED freezes on the last UEFI frame after ExitBootServices unless XNU triggers DSI0 0x2C updates.", "Dual 540 px pipes with right-half address base + 540*4 are mandatory; single 1080 px pipe freezes the lower half."]
+configuration = ["UEFI SimpleFbDxe initializes the dual-pipe display path and hands off 0xFE1A0000; soc/mt6896/patches/xnu/mt6896-console-dsi-pstore.patch enables early -v video console with opaque 0xFF alpha and 30 Hz / panic-sync MT6896 DSI 0x2C frame present."]
+procedure = ["Keep UEFI dual-pipe configuration alive across ExitBootServices; build upstream XNU with mt6896-console-dsi-pstore.patch and verify live console output on device."]
+findings = ["MT6896 command-mode OLED freezes on the last UEFI frame after ExitBootServices unless XNU triggers DSI0 0x2C updates.", "Dual 540 px pipes with right-half address base + 540*4 are mandatory; single 1080 px pipe freezes the lower half.", "Upstream XNU vc_colors leaves alpha=0x00 on 32-bit pixels and defers text console until vcattach; setting alpha=0xFF and enabling text mode on -v brings up live console output in PE_create_console."]
 completion = ["Upstream XNU console and MobileFramebuffer present frames reliably on the command-mode panel."]
-limits = ["Upstream XNU build does not yet include the MT6896 DSI 0x2C present hook."]
-next_action = ["Add a minimal MT6896 DSI 0x2C console present module to the XNU build."]
-evidence = []
+limits = ["MT6896 DSI 0x2C console present is implemented and pending first live-device verification on upstream ipados-17.7.11."]
+next_action = ["Boot the CI-built upstream ipados-17.7.11 kernel with mt6896-console-dsi-pstore.patch on PJH110 and verify live on-screen console output."]
+evidence = [
+  { kind = "source", reference = "soc/mt6896/patches/xnu/mt6896-console-dsi-pstore.patch", result = "MT6896 dual-pipe DSI 0x2C video console present and opaque alpha patch for upstream XNU." },
+]
 
 [[area]]
 id = "input"
@@ -171,32 +173,33 @@ evidence = []
 
 [[area]]
 id = "packaging"
-status = "implemented"
+status = "host-verified"
 components = ["XnuPrelink"]
-paths = ["patches/xnu/series"]
+paths = ["patches/xnu/series", "board.toml"]
 inputs = ["Apple iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw (iPad7,1, pure arm64), UniXNU/UniXNU core, XnuPrelink."]
-configuration = ["board.toml defines XnuPrelink archive build, device patches/xnu/series, and 32 MiB PJH110ESP payload settings; .github/workflows/build-kernel.yml automates macOS builds."]
-procedure = ["Run ./unixnu build kernel prelink payload -D ../UniXNU-pjh110 on macOS and package outputs into boot_b 4K-sector FAT16 ESP."]
-findings = ["First CI run passed defconfig and fetch cleanly; omitting the conflicting upstream zzz-boot-progress.patch unblocks kernel patching.", "Run 51884326500 compiled and prelinked the full ipados-17.7.11-21H461 XNU 10063 kernel cleanly on macos-15-intel (Xcode 26.0.1); prelinked payload files take 49 MiB, so [payload] size_mib is raised from 32 to 60 MiB (fits inside 64 MiB boot_b)."]
-completion = ["CI produces reproducible kernel.macho, kernel.macho.adt, and kernel.macho.trustcache artifacts."]
-limits = ["First clean prelink artifact is currently building in CI."]
-next_action = ["Verify build-kernel.yml finishes green and download the prelinked ipados-17.7.11 kernel."]
+configuration = ["board.toml defines XnuPrelink archive build, device patches/xnu/series, and 60 MiB PJH110ESP payload settings with loader = 'firmware'; .github/workflows/build-kernel.yml automates macOS builds."]
+procedure = ["Run ./unixnu build kernel prelink payload -D ../UniXNU-pjh110 on macOS and repack payload contents into a 4096-byte-sector FAT16 ESP for boot_b."]
+findings = ["First CI run passed defconfig and fetch cleanly; omitting the conflicting upstream zzz-boot-progress.patch unblocks kernel patching.", "Run 51885990070 completed the full ipados-17.7.11-21H461 XNU 10063 build, prelink, and 60 MiB payload packaging cleanly on macos-15-intel (Xcode 26.0.1), producing kernel.macho (51,965,952 B) and kernel.macho.adt (13,952 B)."]
+completion = ["CI produces reproducible kernel.macho, kernel.macho.adt, and payload.img artifacts."]
+limits = ["Upstream unixnu build payload creates a 512-byte-sector FAT image; PJH110 boot_b requires repacking into 4096-byte-sector FAT16."]
+next_action = ["Rebuild with mt6896-console-dsi-pstore.patch, repack to 4K FAT16, and verify on live PJH110 hardware."]
 evidence = [
   { kind = "source", reference = "patches/xnu/series", result = "Patch series selecting iPadOS 17.7.11 XnuPrelink patches." },
+  { kind = "build", reference = "github-actions:51885990070", result = "Green macos-15-intel build producing prelinked kernel.macho (51,965,952 B), hardware.dtb (1,562 B), and 60 MiB payload.img." },
 ]
 
 [[area]]
 id = "diagnostics"
 status = "implemented"
 components = []
-paths = ["porting.toml"]
-inputs = ["UEFI native USB CDC-ACM live serial (MtkUsbLogDxe, VID 0x1D6B / PID 0x0104, 64 KiB circular ULOG ring at 0x48170000, !RB remote cold reboot), Android ramoops pstore at 0x480AF000."]
-configuration = ["UEFI streams complete PrePi/DXE/UniXNU/DarwinBoot logs to host COMx and flushes before ExitBootServices."]
-procedure = ["Capture COMx during fastboot boot through ExitBootServices; validate porting.toml via porting-record.yml CI."]
-findings = ["No external UART pads are required for UEFI/DarwinBoot diagnostics once MtkUsbLogDxe is active."]
-completion = ["Both UEFI/DarwinBoot USB logging and XNU early console/USB logging capture full boot traces."]
-limits = ["XNU-side early USB serial for upstream xnu-10063 is not yet integrated."]
-next_action = ["Pass porting-record.yml check and add early MT6896 diagnostic output to upstream XNU."]
+paths = ["porting.toml", "soc/mt6896/patches/xnu/mt6896-console-dsi-pstore.patch"]
+inputs = ["UEFI native USB CDC-ACM live serial (MtkUsbLogDxe, VID 0x1D6B / PID 0x0104, 64 KiB circular ULOG ring at 0x48170000, !RB remote cold reboot), Android ramoops pstore at 0x480AF000 (DBGC ring, 256 KiB)."]
+configuration = ["UEFI streams complete PrePi/DXE/UniXNU/DarwinBoot logs to host COMx and flushes before ExitBootServices; mt6896-console-dsi-pstore.patch registers 0x480AF000 ramoops pstore as an XNU pe_serial backend and mirrors vcputc output into it."]
+procedure = ["Capture COMx during fastboot boot through ExitBootServices; after rebooting to stock ColorOS, read /sys/fs/pstore/console-ramoops-0 via adb shell su; validate porting.toml via porting-record.yml CI."]
+findings = ["No external UART pads are required for UEFI/DarwinBoot diagnostics once MtkUsbLogDxe is active.", "Registering 0x480AF000 pstore in pe_serial.c before the soc_base==0 early return captures both PE_kputc/kprintf and panic logs without switching the console away from video."]
+completion = ["Both UEFI/DarwinBoot USB logging and XNU early console/pstore logging capture full boot traces."]
+limits = ["XNU pstore capture is implemented and pending first live-device readback via /sys/fs/pstore/console-ramoops-0."]
+next_action = ["Boot patched upstream ipados-17.7.11 kernel on PJH110 and verify console-ramoops-0 readback."]
 evidence = [
-  { kind = "source", reference = "porting.toml", result = "Initial 13-area Format 2 porting record for OPPO Reno11 5G (PJH110)." },
+  { kind = "source", reference = "soc/mt6896/patches/xnu/mt6896-console-dsi-pstore.patch", result = "MT6896 ramoops pstore serial backend and video console mirror." },
 ]

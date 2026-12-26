@@ -1,0 +1,558 @@
+From: daoli886 <daoli886@users.noreply.github.com>
+Subject: [PATCH] mt6896: add ramoops pstore serial and command-mode DSI 0x2C console present
+
+Register an MT6896 ramoops pstore (0x480AF000, DBGC ring) serial backend in
+pe_serial.c and trigger the verified MT6896 dual-pipe command-mode DSI 0x2C
+frame update from video_console.c (with opaque 0xFF alpha for MTK OVL and
+immediate -v verbose text console activation).
+
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -740,6 +740,133 @@
+ 	const char *str,
+ 	struct pe_serial_functions *fns);
+ 
++#if defined(__arm64__)
++#define MT6896_PSTORE_PHYS   0x480AF000ULL
++#define MT6896_PSTORE_SIZE   0x40000U
++#define MT6896_PSTORE_HDR    12U
++#define MT6896_PSTORE_CAP    (MT6896_PSTORE_SIZE - MT6896_PSTORE_HDR)
++#define MT6896_PSTORE_SIG    0x43474244U /* "DBGC" */
++
++static volatile uint8_t *mt6896_pstore_base = NULL;
++static volatile uint32_t mt6896_pstore_busy = 0;
++static bool mt6896_pstore_reset_done = false;
++
++extern void mt6896_pstore_putc(char c);
++
++static void
++mt6896_pstore_write_byte(uint8_t c)
++{
++	volatile uint8_t *z = __atomic_load_n(&mt6896_pstore_base, __ATOMIC_ACQUIRE);
++	if (z == NULL) {
++		return;
++	}
++	if (__atomic_exchange_n(&mt6896_pstore_busy, 1U, __ATOMIC_ACQUIRE) != 0U) {
++		return;
++	}
++
++	volatile uint32_t *sig   = (volatile uint32_t *)(volatile void *)(z + 0);
++	volatile uint32_t *start = (volatile uint32_t *)(volatile void *)(z + 4);
++	volatile uint32_t *size  = (volatile uint32_t *)(volatile void *)(z + 8);
++
++	if (*sig != MT6896_PSTORE_SIG || *start >= MT6896_PSTORE_CAP || *size > MT6896_PSTORE_CAP) {
++		*start = 0U;
++		*size  = 0U;
++		*sig   = MT6896_PSTORE_SIG;
++	}
++
++	uint32_t ring_start = *start;
++	uint32_t n = *size;
++	if (n >= MT6896_PSTORE_CAP) {
++		ring_start = (ring_start + 1U) % MT6896_PSTORE_CAP;
++		n = MT6896_PSTORE_CAP - 1U;
++	}
++	uint32_t at = ring_start + n;
++	if (at >= MT6896_PSTORE_CAP) {
++		at -= MT6896_PSTORE_CAP;
++	}
++	z[MT6896_PSTORE_HDR + at] = c;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*start = ring_start;
++	*size  = n + 1U;
++	__asm__ volatile ("dsb sy" ::: "memory");
++
++	__atomic_store_n(&mt6896_pstore_busy, 0U, __ATOMIC_RELEASE);
++}
++
++void
++mt6896_pstore_putc(char c)
++{
++	mt6896_pstore_write_byte((uint8_t)c);
++}
++
++static void
++mt6896_pstore_init(void)
++{
++	if (__atomic_load_n(&mt6896_pstore_base, __ATOMIC_ACQUIRE) == NULL) {
++		vm_offset_t mapped = ml_io_map_wcomb((vm_offset_t)MT6896_PSTORE_PHYS, MT6896_PSTORE_SIZE);
++		if (mapped == 0) {
++			mapped = ml_io_map((vm_offset_t)MT6896_PSTORE_PHYS, MT6896_PSTORE_SIZE);
++		}
++		if (mapped == 0) {
++			return;
++		}
++		__atomic_store_n(&mt6896_pstore_base, (volatile uint8_t *)mapped, __ATOMIC_RELEASE);
++	}
++
++	if (!mt6896_pstore_reset_done) {
++		volatile uint8_t *z = __atomic_load_n(&mt6896_pstore_base, __ATOMIC_ACQUIRE);
++		if (z != NULL) {
++			volatile uint32_t *sig   = (volatile uint32_t *)(volatile void *)(z + 0);
++			volatile uint32_t *start = (volatile uint32_t *)(volatile void *)(z + 4);
++			volatile uint32_t *size  = (volatile uint32_t *)(volatile void *)(z + 8);
++			*start = 0U;
++			*size  = 0U;
++			*sig   = MT6896_PSTORE_SIG;
++			__asm__ volatile ("dsb sy" ::: "memory");
++			mt6896_pstore_reset_done = true;
++			const char *banner = "\n[MT6896] UniXNU pstore serial active\n";
++			while (*banner != '\0') {
++				mt6896_pstore_write_byte((uint8_t)*banner++);
++			}
++		}
++	}
++}
++
++static unsigned int
++mt6896_pstore_tr0(void)
++{
++	return 1U;
++}
++
++static void
++mt6896_pstore_td0(uint8_t c)
++{
++	mt6896_pstore_write_byte(c);
++}
++
++static unsigned int
++mt6896_pstore_rr0(void)
++{
++	return 0U;
++}
++
++static uint8_t
++mt6896_pstore_rd0(void)
++{
++	return 0U;
++}
++
++SECURITY_READ_ONLY_LATE(static struct pe_serial_functions) mt6896_pstore_serial_functions =
++{
++	.init = mt6896_pstore_init,
++	.transmit_ready = mt6896_pstore_tr0,
++	.transmit_data = mt6896_pstore_td0,
++	.receive_ready = mt6896_pstore_rr0,
++	.receive_data = mt6896_pstore_rd0,
++	.device = (serial_device_t)0
++};
++#endif /* defined(__arm64__) */
++
+ static void
+ register_serial_functions(struct pe_serial_functions *fns)
+ {
+@@ -819,11 +946,18 @@
+ 		return gPESF != NULL;
+ 	}
+ 
++#if defined(__arm64__)
++	register_serial_functions(&mt6896_pstore_serial_functions);
++#endif
++
+ 	soc_base = pe_arm_get_soc_base_phys();
+ 
+ 	if (soc_base == 0) {
+-		uart_initted = true;
+-		return 0;
++		if (gPESF == NULL) {
++			uart_initted = true;
++			return 0;
++		}
++		goto init_registered_serial;
+ 	}
+ 
+ 	PE_parse_boot_argn("disable-uart-irq", &disable_uart_irq, sizeof(disable_uart_irq));
+@@ -960,6 +1094,7 @@
+ 	}
+ #endif /* APPLE_UART */
+ 
++init_registered_serial:
+ 	fns = gPESF;
+ 	while (fns != NULL) {
+ 		serial_do_transmit = 1;
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -99,6 +99,9 @@
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
+ #include <machine/machine_cpu.h>
++#if defined(__arm64__)
++#include <machine/machine_routines.h>
++#endif
+ 
+ #include <pexpert/pexpert.h>
+ #include <sys/kdebug.h>
+@@ -1227,9 +1230,276 @@
+ 	gc_ops.update_color(color, fore);
+ }
+ 
++#if defined(__arm64__)
++extern void mt6896_pstore_putc(char c);
++
++static volatile uint32_t *mt6896_display0 = NULL;
++static volatile uint32_t *mt6896_display1 = NULL;
++static uint64_t mt6896_fb_phys = 0;
++static uint32_t mt6896_fb_height = 0;
++static uint32_t mt6896_fb_stride = 0;
++static uint32_t mt6896_dsi_inflight = 0;
++static uint32_t mt6896_dsi_busy_skips = 0;
++static uint64_t mt6896_last_present_ticks = 0;
++static volatile uint32_t mt6896_dsi_lock = 0;
++
++enum {
++	MTK_DISP0_MISC          = 0x00F0U,
++	MTK_MUTEX_EN            = 0x0020U,
++	MTK_MUTEX_SOF0          = 0x002CU,
++	MTK_MUTEX_MOD0          = 0x0030U,
++	MTK_MUTEX_MOD1          = 0x0034U,
++	MTK_OVL_INTSTA          = 0x0008U,
++	MTK_OVL_EN              = 0x000CU,
++	MTK_OVL_ROI_SIZE        = 0x0020U,
++	MTK_OVL_SRC_CON         = 0x002CU,
++	MTK_DSI_START           = 0x0000U,
++	MTK_DSI_INTSTA          = 0x000CU,
++	MTK_DSI_MODE_CTRL       = 0x0014U,
++	MTK_DSI_TXRX_CTRL       = 0x0018U,
++	MTK_DSI_PSCTRL          = 0x001CU,
++	MTK_DSI_CMDQ_SIZE       = 0x0060U,
++	MTK_DSI_CMD_TYPE1_HS    = 0x006CU,
++	MTK_DSI_MEM_CONTI       = 0x0090U,
++	MTK_DSI_BUF_CON0        = 0x0400U,
++	MTK_DSI_TX_BUF_RW_TIMES = 0x0410U,
++	MTK_DSI_CMDQ0           = 0x0D00U,
++	MTK_DSI_FRAME_DONE      = (1U << 4),
++	MTK_DSI_WMEM_CONTI      = 0x3CU,
++};
++
++static inline uint32_t
++mtk_rd32(volatile uint32_t *base, uint32_t off)
++{
++	return *(volatile uint32_t *)(volatile void *)((volatile uint8_t *)base + off);
++}
++
++static inline void
++mtk_wr32(volatile uint32_t *base, uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *)(volatile void *)((volatile uint8_t *)base + off) = val;
++}
++
++static inline uint64_t
++mtk_cntpct(void)
++{
++	uint64_t v;
++	__asm__ volatile ("mrs %0, cntpct_el0" : "=r"(v));
++	return v;
++}
++
++static inline uint64_t
++mtk_cntfrq(void)
++{
++	uint64_t f;
++	__asm__ volatile ("mrs %0, cntfrq_el0" : "=r"(f));
++	return f ? f : 13000000ULL;
++}
++
++static void
++mtk_rdma_program_half(volatile uint32_t *rdma, uint32_t height)
++{
++	mtk_wr32(rdma, 0xB8U, mtk_rd32(rdma, 0xB8U) | (1U << 1));
++	mtk_wr32(rdma, 0x10U, mtk_rd32(rdma, 0x10U) | 0x1U);
++	mtk_wr32(rdma, 0x14U, 540U);
++	mtk_wr32(rdma, 0x18U, height);
++	mtk_wr32(rdma, 0x30U, 0x42380226U);
++	mtk_wr32(rdma, 0x34U, 0x42260201U);
++	mtk_wr32(rdma, 0x3CU, 0x00000100U);
++	mtk_wr32(rdma, 0xE8U, 0x01380125U);
++	mtk_wr32(rdma, 0x40U, 0x0F300000U);
++	mtk_wr32(rdma, 0xA8U, 0x0F2F025DU);
++	mtk_wr32(rdma, 0xD0U, 0x0282026FU);
++	mtk_wr32(rdma, 0xD4U, 0x026F024AU);
++	mtk_wr32(rdma, 0xD8U, 0x024A024AU);
++	mtk_wr32(rdma, 0xDCU, 0x026F026FU);
++	mtk_wr32(rdma, 0xB0U, 0x00000000U);
++	mtk_wr32(rdma, 0x1CU, 2170U);
++	mtk_wr32(rdma, 0x1A8U, 0x20000000U);
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++mtk_ovl_program_endpoint(volatile uint32_t *ovl, uint64_t addr, uint32_t width, uint32_t height, uint32_t stride)
++{
++	mtk_wr32(ovl, 0xD0U, 384U << 16);
++	mtk_wr32(ovl, 0x1E0U, 0x207F00FFU);
++	mtk_wr32(ovl, 0x1F8U, 0xF1FF7777U);
++	mtk_wr32(ovl, 0x1FCU, 0x00007777U);
++	mtk_wr32(ovl, 0x20CU, 0x00008040U);
++	mtk_wr32(ovl, 0x210U, 0x00000000U);
++	mtk_wr32(ovl, 0x220U, 0x80000000U);
++	mtk_wr32(ovl, 0xC8U, 0x03FF03FFU);
++	__asm__ volatile ("dsb sy" ::: "memory");
++
++	uint32_t wh = ((height & 0x1FFFU) << 16) | (width & 0x1FFFU);
++	mtk_wr32(ovl, MTK_OVL_ROI_SIZE, wh);
++	mtk_wr32(ovl, 0x30U, 0x000021FFU);
++	mtk_wr32(ovl, 0x38U, wh);
++	mtk_wr32(ovl, 0x3CU, 0U);
++	mtk_wr32(ovl, 0x40U, 0U);
++	mtk_wr32(ovl, 0x44U, stride);
++	mtk_wr32(ovl, 0xF40U, (uint32_t)addr);
++	mtk_wr32(ovl, 0xF44U, 0U);
++	mtk_wr32(ovl, 0xF48U, 0U);
++	mtk_wr32(ovl, 0xC0U, 1U);
++	mtk_wr32(ovl, 0xC8U, 0x03FF03FFU);
++	mtk_wr32(ovl, MTK_OVL_INTSTA, 0U);
++	mtk_wr32(ovl, MTK_OVL_SRC_CON, 1U);
++	mtk_wr32(ovl, MTK_OVL_EN, mtk_rd32(ovl, MTK_OVL_EN) | 1U);
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++mtk_mutex_trigger(volatile uint32_t *mutex)
++{
++	if (!mtk_rd32(mutex, MTK_MUTEX_MOD0) && !mtk_rd32(mutex, MTK_MUTEX_MOD1)) {
++		return;
++	}
++	mtk_wr32(mutex, MTK_MUTEX_SOF0, 0U);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	mtk_wr32(mutex, MTK_MUTEX_EN, 1U);
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++mt6896_dsi_init(uint64_t fb_phys, uint32_t height, uint32_t stride)
++{
++	mt6896_fb_phys = fb_phys;
++	mt6896_fb_height = height;
++	mt6896_fb_stride = stride;
++
++	if (mt6896_display0 == NULL) {
++		vm_offset_t d0 = ml_io_map(0x14000000ULL, 0x20000U);
++		if (d0 != 0) {
++			mt6896_display0 = (volatile uint32_t *)d0;
++		}
++	}
++	if (mt6896_display1 == NULL) {
++		vm_offset_t d1 = ml_io_map(0x14400000ULL, 0x10000U);
++		if (d1 != 0) {
++			mt6896_display1 = (volatile uint32_t *)d1;
++		}
++	}
++}
++
++static void
++mt6896_dsi_present(bool force)
++{
++	if (mt6896_display0 == NULL || mt6896_display1 == NULL ||
++	    mt6896_fb_phys == 0 || mt6896_fb_height == 0 || mt6896_fb_stride == 0) {
++		return;
++	}
++
++	uint64_t freq = mtk_cntfrq();
++	uint64_t now = mtk_cntpct();
++	if (!force && mt6896_last_present_ticks != 0 &&
++	    (now - mt6896_last_present_ticks) < (freq / 30ULL)) {
++		return;
++	}
++
++	if (__atomic_exchange_n(&mt6896_dsi_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {
++		return;
++	}
++
++	volatile uint32_t *disp0  = mt6896_display0;
++	volatile uint32_t *mutex0 = (volatile uint32_t *)(volatile void *)((volatile uint8_t *)mt6896_display0 + 0x1000U);
++	volatile uint32_t *rdma0  = (volatile uint32_t *)(volatile void *)((volatile uint8_t *)mt6896_display0 + 0x6000U);
++	volatile uint32_t *dsi    = (volatile uint32_t *)(volatile void *)((volatile uint8_t *)mt6896_display0 + 0x17000U);
++	volatile uint32_t *mutex1 = (volatile uint32_t *)(volatile void *)((volatile uint8_t *)mt6896_display1 + 0x1000U);
++	volatile uint32_t *ovl1   = (volatile uint32_t *)(volatile void *)((volatile uint8_t *)mt6896_display1 + 0x2000U);
++	volatile uint32_t *ovl32l = (volatile uint32_t *)(volatile void *)((volatile uint8_t *)mt6896_display1 + 0x4000U);
++	volatile uint32_t *rdma2  = (volatile uint32_t *)(volatile void *)((volatile uint8_t *)mt6896_display1 + 0x6000U);
++
++	if (mt6896_dsi_inflight != 0U) {
++		if ((mtk_rd32(dsi, MTK_DSI_INTSTA) & MTK_DSI_FRAME_DONE) != 0U) {
++			mt6896_dsi_inflight = 0U;
++			mt6896_dsi_busy_skips = 0U;
++		} else if (!force && ++mt6896_dsi_busy_skips < 8U) {
++			__atomic_store_n(&mt6896_dsi_lock, 0U, __ATOMIC_RELEASE);
++			return;
++		} else {
++			mt6896_dsi_inflight = 0U;
++			mt6896_dsi_busy_skips = 0U;
++		}
++	}
++
++	__asm__ volatile ("dsb sy" ::: "memory");
++
++	mtk_rdma_program_half(rdma0, mt6896_fb_height);
++	mtk_rdma_program_half(rdma2, mt6896_fb_height);
++
++	uint64_t right_addr = mt6896_fb_phys + 540ULL * 4ULL;
++	mtk_ovl_program_endpoint(ovl32l, right_addr, 540U, mt6896_fb_height, mt6896_fb_stride);
++	mtk_ovl_program_endpoint(ovl1, right_addr, 540U, mt6896_fb_height, mt6896_fb_stride);
++
++	mtk_mutex_trigger(mutex0);
++	mtk_mutex_trigger(mutex1);
++
++	mtk_wr32(dsi, MTK_DSI_INTSTA, 0U);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	(void)mtk_rd32(dsi, MTK_DSI_INTSTA);
++
++	mtk_wr32(disp0, MTK_DISP0_MISC, mtk_rd32(disp0, MTK_DISP0_MISC) | 0x1U);
++
++	uint32_t mode = mtk_rd32(dsi, MTK_DSI_MODE_CTRL);
++	mode &= ~0x3U;
++	mode &= ~(1U << 20);
++	mtk_wr32(dsi, MTK_DSI_MODE_CTRL, mode);
++
++	uint32_t txrx = mtk_rd32(dsi, MTK_DSI_TXRX_CTRL);
++	txrx |= (1U << 16);
++	txrx = (txrx & ~(0xFU << 2)) | (0xFU << 2);
++	txrx |= (1U << 9);
++	txrx &= ~(1U << 8);
++	mtk_wr32(dsi, MTK_DSI_TXRX_CTRL, txrx);
++
++	mtk_wr32(dsi, MTK_DSI_CMD_TYPE1_HS, mtk_rd32(dsi, MTK_DSI_CMD_TYPE1_HS) & ~(1U << 16));
++
++	uint32_t ps = mtk_rd32(dsi, MTK_DSI_PSCTRL);
++	ps = (ps & ~((0xFU << 16) | 0x7FFFU)) | (5U << 16) | 1080U;
++	mtk_wr32(dsi, MTK_DSI_PSCTRL, ps);
++
++	mtk_wr32(dsi, MTK_DSI_TX_BUF_RW_TIMES, 289440U);
++	mtk_wr32(dsi, MTK_DSI_BUF_CON0, mtk_rd32(dsi, MTK_DSI_BUF_CON0) | 1U);
++
++	mtk_wr32(dsi, MTK_DSI_MEM_CONTI, MTK_DSI_WMEM_CONTI);
++	mtk_wr32(dsi, MTK_DSI_CMDQ0, 0x002C3909U);
++	uint32_t cmdq = mtk_rd32(dsi, MTK_DSI_CMDQ_SIZE);
++	cmdq = (cmdq & ~0xFFU) | 1U;
++	cmdq |= (1U << 15);
++	mtk_wr32(dsi, MTK_DSI_CMDQ_SIZE, cmdq);
++
++	mtk_wr32(dsi, MTK_DSI_INTSTA, 0U);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	mtk_wr32(dsi, MTK_DSI_START, 0U);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	mtk_wr32(dsi, MTK_DSI_START, 1U);
++	__asm__ volatile ("dsb sy" ::: "memory");
++
++	mt6896_dsi_inflight = 1U;
++	if (force) {
++		uint64_t deadline = mtk_cntpct() + (freq * 4ULL) / 1000ULL;
++		while (mtk_cntpct() < deadline) {
++			if ((mtk_rd32(dsi, MTK_DSI_INTSTA) & MTK_DSI_FRAME_DONE) != 0U) {
++				mt6896_dsi_inflight = 0U;
++				mt6896_dsi_busy_skips = 0U;
++				break;
++			}
++		}
++	}
++
++	mt6896_last_present_ticks = mtk_cntpct();
++	__atomic_store_n(&mt6896_dsi_lock, 0U, __ATOMIC_RELEASE);
++}
++#endif /* defined(__arm64__) */
++
+ void
+-vcputc_options(char c, __unused bool poll)
+-{
++vcputc_options(char c, bool poll)
++{
++#if defined(__arm64__)
++	mt6896_pstore_putc(c);
++#endif
+ 	if (gc_initialized && gc_enabled) {
+ 		VCPUTC_LOCK_LOCK();
+ 		if (gc_enabled) {
+@@ -1241,6 +1511,13 @@
+ 		abandon_preemption_disable_measurement();
+ #endif /* SCHED_HYGIENE_DEBUG */
+ 		VCPUTC_LOCK_UNLOCK();
++#if defined(__arm64__)
++		if (c == '\n') {
++			mt6896_dsi_present(poll);
++		} else if (!poll) {
++			mt6896_dsi_present(false);
++		}
++#endif
+ 	}
+ }
+ 
+@@ -1263,15 +1540,15 @@
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 2 };
+ 
+ static uint32_t vc_colors[8][4] = {
+-	{ 0xFFFFFFFF, 0x00000000, 0x00000000, 0x00000000 },     /* black */
+-	{ 0x23232323, 0x7C007C00, 0x00FF0000, 0x3FF00000 },     /* red	*/
+-	{ 0xb9b9b9b9, 0x03e003e0, 0x0000FF00, 0x000FFC00 },     /* green */
+-	{ 0x05050505, 0x7FE07FE0, 0x00FFFF00, 0x3FFFFC00 },     /* yellow */
+-	{ 0xd2d2d2d2, 0x001f001f, 0x000000FF, 0x000003FF },     /* blue	 */
++	{ 0xFFFFFFFF, 0x00000000, 0xFF000000, 0x00000000 },     /* black */
++	{ 0x23232323, 0x7C007C00, 0xFFFF0000, 0x3FF00000 },     /* red	*/
++	{ 0xb9b9b9b9, 0x03e003e0, 0xFF00FF00, 0x000FFC00 },     /* green */
++	{ 0x05050505, 0x7FE07FE0, 0xFFFFFF00, 0x3FFFFC00 },     /* yellow */
++	{ 0xd2d2d2d2, 0x001f001f, 0xFF0000FF, 0x000003FF },     /* blue	 */
+ //	{ 0x80808080, 0x31933193, 0x00666699, 0x00000000 },	/* blue	 */
+-	{ 0x18181818, 0x7C1F7C1F, 0x00FF00FF, 0x3FF003FF },     /* magenta */
+-	{ 0xb4b4b4b4, 0x03FF03FF, 0x0000FFFF, 0x000FFFFF },     /* cyan	*/
+-	{ 0x00000000, 0x7FFF7FFF, 0x00FFFFFF, 0x3FFFFFFF }      /* white */
++	{ 0x18181818, 0x7C1F7C1F, 0xFFFF00FF, 0x3FF003FF },     /* magenta */
++	{ 0xb4b4b4b4, 0x03FF03FF, 0xFF00FFFF, 0x000FFFFF },     /* cyan	*/
++	{ 0x00000000, 0x7FFF7FFF, 0xFFFFFFFF, 0x3FFFFFFF }      /* white */
+ };
+ 
+ static uint32_t vc_color_fore = 0;
+@@ -1723,7 +2000,7 @@
+ 			break;
+ 		case 32:
+ 			for (col = 0; col < 8; col++) {
+-				where[col] = ~where[col];
++				where[col] = 0xFF000000U | (~where[col] & 0x00FFFFFFU);
+ 			}
+ 			break;
+ 		}
+@@ -2895,6 +3172,13 @@
+ 		} else {
+ 			vinfo = new_vinfo;
+ 		}
++#if defined(__arm64__)
++		if (new_vinfo.v_physaddr != 0) {
++			mt6896_dsi_init((uint64_t)new_vinfo.v_physaddr,
++			    (uint32_t)new_vinfo.v_height,
++			    (uint32_t)new_vinfo.v_rowbytes);
++		}
++#endif
+ 
+ 		// If we changed the virtual address, remove the old mapping
+ 		if (newVideoVirt != 0) {
+@@ -2933,6 +3217,20 @@
+ 	graphics_now = gc_graphics_boot && !gc_desire_text;
+ 	switch (op) {
+ 	case kPEGraphicsMode:
++#if defined(__arm64__)
++	{
++		int verbose_boot = 0;
++		if (PE_parse_boot_argn("-v", &verbose_boot, sizeof(verbose_boot)) &&
++		    !console_is_serial()) {
++			gc_graphics_boot = FALSE;
++			gc_desire_text = TRUE;
++			gc_enable(TRUE);
++			gc_acquired = TRUE;
++			mt6896_dsi_present(true);
++			break;
++		}
++	}
++#endif
+ 		gc_graphics_boot = TRUE;
+ 		gc_desire_text = FALSE;
+ 		break;
+@@ -2969,6 +3267,11 @@
+ 		gc_enable( !graphics_now );
+ 		gc_acquired = TRUE;
+ 		gc_desire_text = FALSE;
++#if defined(__arm64__)
++		if (!graphics_now) {
++			mt6896_dsi_present(true);
++		}
++#endif
+ 		break;
+ 
+ 	case kPEDisableScreen:
