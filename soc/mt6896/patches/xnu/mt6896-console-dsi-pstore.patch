@@ -462,7 +462,7 @@ immediate -v verbose text console activation).
 +{
 +	mt6896_pstore_putc(c);
 +	if (gc_initialized && gc_enabled) {
-+		vc_putchar(c);
++		gc_putchar(c);
 +		if (c == '\n') {
 +			mt6896_dsi_present(true);
 +		}
