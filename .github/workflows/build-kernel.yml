@@ -73,8 +73,23 @@ jobs:
           fi
 
       - name: Install build tools
+        env:
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
-          brew install dtc cmake ninja unifdef mtools blacktop/tap/ipsw zstd
+          PKGS=()
+          command -v dtc >/dev/null || PKGS+=(dtc)
+          command -v cmake >/dev/null || PKGS+=(cmake)
+          command -v ninja >/dev/null || PKGS+=(ninja)
+          command -v unifdef >/dev/null || PKGS+=(unifdef)
+          command -v mformat >/dev/null || PKGS+=(mtools)
+          command -v zstd >/dev/null || PKGS+=(zstd)
+          if [ "${#PKGS[@]}" -gt 0 ]; then
+            brew install "${PKGS[@]}"
+          fi
+          if ! command -v ipsw >/dev/null; then
+            brew install --cask blacktop/tap/ipsw
+          fi
           for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput mformat mcopy ipsw unifdef zstd; do
             command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 1; }
           done
