@@ -1,65 +1,70 @@
+schema_version = 2
+
 [board]
 name = "pjh110"
 soc = "MT6896"
-description = "OPPO Reno11 5G (PJH110 / MediaTek Dimensity 8200)"
+soc_source = "mt6896"
+os_profile = "ipados-17.7.11-21H461"
+description = "OPPO Reno11 5G (PJH110, MediaTek MT6896 / Dimensity 8200) UniXNU bring-up"
 kit = "pjh110"
 
-[hardware]
-dram_base = 0x40000000
-dram_size = 0x300000000          # 12 GiB LPDDR5
-timer_hz = 13000000              # 13 MHz ARM generic timer
-gicd_base = 0x0c000000
-gicd_size = 0x00010000
-gicr_base = 0x0c040000
-gicr_size = 0x00100000
-fb_base = 0xfe1a0000
-fb_width = 1080
-fb_height = 2412
-fb_stride = 4352                 # 1088 px * 4 B (ARGB8888)
-ufs_hci_base = 0x112b0000
-ufs_phy_base = 0x112a0000
-ufs_pwr_base = 0x11f10000
-usb_mac_base = 0x11201000
-usb_ippc_base = 0x11203e00
-usb_phy_base = 0x11e40000
-wdt_base = 0x1c007000
-kpd_base = 0x1c00e000
-pmif_base = 0x1c804000
-cpu_regs = [0x000, 0x100, 0x200, 0x300, 0x400, 0x500, 0x600, 0x700]
+[arch]
+page_size = 4096
+
+[components]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot"]
 
 [kernel]
 defconfig = "pjh110_defconfig"
+config_fragments = [
+  "arch:configs/common.config",
+  "soc:configs/mt6896.config",
+  "os:configs/ipados.config",
+]
+patch_series = [
+  "arch:patches/xnu/series",
+  "soc:patches/xnu/series",
+  "os:patches/xnu/series",
+  "device:patches/xnu/series",
+]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "component:SoftwareAES",
+  "build-software-aes-bindings.py",
+  "build-mockfs-fixture.py",
+  "build-libpthread-kernel.py",
+]
 
-[firmware]
-config = "pjh110"
-dsc = "Platform/Xiaomi/pearlPkg/pjh110.dsc"
-fd = "Build/PJH110/{target}_GCC5/FV/PEARL_UEFI.fd"
+[device_tree]
+source = "device:dts/pjh110.dts"
+include_dirs = ["soc:dts"]
 
 [payload]
 volume = "PJH110ESP"
 size_mib = 32
-loader = "firmware"
-title = "UniXNU (OPPO Reno11 / MT6896)"
-dram_size = "0x300000000"
-timeout = 10
-
+loader = "files"
+title = "UniXNU - OPPO Reno11 (PJH110)"
 kernel_args = [
   "-v",
   "serial=3",
-  "debug=0x8",
-  "keepsyms=1",
-  "-noprogress",
-  "cpus=8",
-  "yukino-irq-test=1",
-  "yukino-no-rtc=1",
-  "yukino-text-console=1",
-  "yukino-usb=1",
-  "yukino-panic-halt=1",
-  "maxmem=3072",
+  "debug=0x14e",
+  "-no_slto_panic",
+  "smp=1",
+  "armcpu-self-ipi=1",
 ]
 
 [payload.adt]
-tool = "scripts/make-pjh110-adt.py"
+chip_id = "0x8011"
 owned_memory_size = "0x40000000"
-cpu_regs = "0,0x100,0x200,0x300,0x400,0x500,0x600,0x700"
-psci_method = "smc"
+root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
+unique_chip_id = "00000001"
+
+[adt.defaults.u32]
+"kern.maxvnodes" = 32768
+
+[bootimg.image]
+header_version = 2
+pagesize = 2048

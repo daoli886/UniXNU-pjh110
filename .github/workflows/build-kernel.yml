@@ -1,0 +1,102 @@
+name: Build PJH110 UniXNU Kernel (iPadOS 17.7.11)
+
+on:
+  workflow_dispatch:
+    inputs:
+      unixnu_ref:
+        description: "UniXNU/UniXNU git ref or commit"
+        type: string
+        default: "ccd2dc1b4e25d518e007812f39ce375164c8cebe"
+      build_payload:
+        description: "Also run unixnu build payload (generates ADT/trustcache)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-pjh110-kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-kernel:
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - name: Checkout UniXNU-pjh110
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Checkout UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref || 'ccd2dc1b4e25d518e007812f39ce375164c8cebe' }}
+          path: UniXNU
+          submodules: recursive
+
+      - name: Select Xcode with iphoneos SDK
+        run: |
+          XCODE_DEV=""
+          for app in /Applications/Xcode.app /Applications/Xcode_*.app; do
+            if [ -d "$app/Contents/Developer" ]; then
+              if DEVELOPER_DIR="$app/Contents/Developer" xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
+                XCODE_DEV="$app/Contents/Developer"
+                break
+              fi
+            fi
+          done
+          [ -n "$XCODE_DEV" ] || { echo "No Xcode with iphoneos SDK found" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install build tools
+        run: |
+          brew install dtc cmake ninja unifdef mtools blacktop/tap/ipsw zstd
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput mformat mcopy ipsw unifdef zstd; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 1; }
+          done
+
+      - name: Configure and fetch UniXNU sources
+        run: |
+          python3 UniXNU/unixnu defconfig pjh110_defconfig -D device
+          python3 UniXNU/unixnu status -D device
+          python3 UniXNU/unixnu fetch -D device
+
+      - name: Build XNU kernel and prelink
+        env:
+          JOBS: "4"
+        run: |
+          python3 UniXNU/unixnu build kernel prelink -D device
+
+      - name: Build payload (ADT + TrustCache)
+        if: ${{ inputs.build_payload != false }}
+        run: |
+          python3 UniXNU/unixnu build payload -D device
+
+      - name: Collect build outputs
+        run: |
+          mkdir -p artifacts
+          find UniXNU/out/pjh110 -maxdepth 5 \( \
+            -name 'kernel.macho*' -o \
+            -name '*.dtb' -o \
+            -name '*.adt' -o \
+            -name '*.trustcache' -o \
+            -name 'unixnu.toml' -o \
+            -name 'mach.development.*' \
+          \) -print -exec cp -f {} artifacts/ \;
+          ls -lh artifacts/
+          shasum -a 256 artifacts/* > artifacts/SHA256SUMS.txt || true
+          cat artifacts/SHA256SUMS.txt || true
+
+      - name: Upload kernel & payload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pjh110-ipados17-kernel-${{ github.run_number }}
+          path: artifacts/
+          retention-days: 14
