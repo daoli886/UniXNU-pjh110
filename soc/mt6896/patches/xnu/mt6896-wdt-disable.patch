@@ -1,0 +1,17 @@
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -819,6 +819,14 @@
+ 			volatile uint32_t *sig   = (volatile uint32_t *)(volatile void *)(z + 0);
+ 			volatile uint32_t *start = (volatile uint32_t *)(volatile void *)(z + 4);
+ 			volatile uint32_t *size  = (volatile uint32_t *)(volatile void *)(z + 8);
++			/* Disable MT6896 TOPRGU watchdog so root-volume wait and panic
++			 * backtrace are not cut off by an early hardware WDT reset.
++			 * Exact register sequence from verified LK watchdog.c. */
++			volatile uint32_t *wdt = (volatile uint32_t *)ml_io_map(0x1C007000ULL, 0x1000U);
++			if (wdt != NULL) {
++				wdt[0] = (wdt[0] & 0xDDFFFFB0U) | 0x22000004U;
++				__asm__ volatile ("dsb sy" ::: "memory");
++			}
+ 			*start = 0U;
+ 			*size  = 0U;
+ 			*sig   = MT6896_PSTORE_SIG;

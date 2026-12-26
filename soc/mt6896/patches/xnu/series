@@ -2,3 +2,4 @@
 mt6896-armcpu-weak-hooks.patch
 mt6896-console-dsi-pstore.patch
 mt6896-panic-log-dt.patch
+mt6896-wdt-disable.patch
