@@ -1,0 +1,43 @@
+version = 1
+
+[boot]
+timeout = 10
+rotate = 0
+fallback_timeout = 10
+connect_all = true
+default = "xnu"
+
+[ui]
+title = "UniXNU - OPPO Reno11 (MT6896)"
+scale = 0
+logo = true
+console = "auto"
+
+[[entry]]
+id = "xnu"
+title = "Boot XNU (PJH110 MT6896 Console)"
+type = "xnu"
+path = "Payloads/kernel.macho"
+args = "-v serial=3 debug=0x8 keepsyms=1 -noprogress cpus=8 yukino-irq-test=1 yukino-no-rtc=1 yukino-text-console=1 yukino-usb=1 yukino-panic-halt=1 maxmem=3072"
+enabled = true
+
+[[entry]]
+id = "exit"
+title = "Return to firmware (UEFI Shell)"
+type = "action"
+action = "exit"
+enabled = true
+
+[[entry]]
+id = "reset"
+title = "Reboot to ColorOS"
+type = "action"
+action = "reset"
+enabled = true
+
+[[entry]]
+id = "shutdown"
+title = "Shutdown"
+type = "action"
+action = "shutdown"
+enabled = true
