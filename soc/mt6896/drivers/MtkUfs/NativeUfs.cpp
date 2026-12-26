@@ -155,7 +155,7 @@ public:
 	IOReturn reportRemovability(bool *value) override { *value = false; return kIOReturnSuccess; }
 	IOReturn reportWriteProtection(bool *value) override { *value = true; return kIOReturnSuccess; }
 	IOReturn doSynchronizeCache() override { return fOnline ? kIOReturnSuccess : kIOReturnNotReady; }
-	IOReturn doSynchronize(UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache(); }
+	IOReturn doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions) override { return doSynchronizeCache(); }
 	IOReturn getWriteCacheState(bool *value) override { *value = false; return kIOReturnSuccess; }
 	IOReturn setWriteCacheState(bool) override { return kIOReturnUnsupported; }
 	IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks,
@@ -237,6 +237,7 @@ bool MtkUfsBlock::start(IOService *provider)
 	if (!IOBlockStorageDevice::start(provider)) {
 		return false;
 	}
+	IOLog("MtkUfs: MtkUfsBlock::start registering IOBlockStorageDevice service\n");
 	registerService();
 	return true;
 }
@@ -638,6 +639,15 @@ IOReturn NativeUfs::readBlocks(uint64_t lba, uint64_t count, IOMemoryDescriptor 
 	IOLockUnlock(fGate);
 
 	if (actualBytes) { *actualBytes = doneBytes; }
+	uint64_t ops = __atomic_load_n(&native_ufs_read_ops, __ATOMIC_RELAXED);
+	if (ops <= 8ULL || status != kIOReturnSuccess) {
+		IOLog("MtkUfs: readBlocks #%llu lba=%llu count=%llu -> st=0x%x (%llu B)\n",
+		      static_cast<unsigned long long>(ops),
+		      static_cast<unsigned long long>(lba),
+		      static_cast<unsigned long long>(count),
+		      static_cast<unsigned int>(status),
+		      static_cast<unsigned long long>(doneBytes));
+	}
 	return status;
 }
 

@@ -183,7 +183,7 @@ immediate -v verbose text console activation).
  
  #include <pexpert/pexpert.h>
  #include <sys/kdebug.h>
-@@ -1227,9 +1230,276 @@
+@@ -1227,9 +1230,280 @@
  	gc_ops.update_color(color, fore);
  }
  
@@ -376,6 +376,10 @@ immediate -v verbose text console activation).
 +			__atomic_store_n(&mt6896_dsi_lock, 0U, __ATOMIC_RELEASE);
 +			return;
 +		} else {
++			if (force) {
++				uint64_t wait_end = mtk_cntpct() + (freq * 16ULL) / 1000ULL;
++				while (mtk_cntpct() < wait_end && (mtk_rd32(dsi, MTK_DSI_INTSTA) & MTK_DSI_FRAME_DONE) == 0U) {}
++			}
 +			mt6896_dsi_inflight = 0U;
 +			mt6896_dsi_busy_skips = 0U;
 +		}
@@ -462,21 +466,21 @@ immediate -v verbose text console activation).
  	if (gc_initialized && gc_enabled) {
  		VCPUTC_LOCK_LOCK();
  		if (gc_enabled) {
-@@ -1241,6 +1511,13 @@
+@@ -1241,6 +1515,13 @@
  		abandon_preemption_disable_measurement();
  #endif /* SCHED_HYGIENE_DEBUG */
  		VCPUTC_LOCK_UNLOCK();
 +#if defined(__arm64__)
 +		if (c == '\n') {
-+			mt6896_dsi_present(poll);
-+		} else if (!poll) {
++			mt6896_dsi_present(true);
++		} else if (poll) {
 +			mt6896_dsi_present(false);
 +		}
 +#endif
  	}
  }
  
-@@ -1263,15 +1540,15 @@
+@@ -1263,15 +1544,15 @@
     1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 2 };
  
  static uint32_t vc_colors[8][4] = {
@@ -500,7 +504,7 @@ immediate -v verbose text console activation).
  };
  
  static uint32_t vc_color_fore = 0;
-@@ -1723,7 +2000,7 @@
+@@ -1723,7 +2004,7 @@
  			break;
  		case 32:
  			for (col = 0; col < 8; col++) {
@@ -509,7 +513,7 @@ immediate -v verbose text console activation).
  			}
  			break;
  		}
-@@ -2895,6 +3172,13 @@
+@@ -2895,6 +3176,13 @@
  		} else {
  			vinfo = new_vinfo;
  		}
@@ -523,7 +527,7 @@ immediate -v verbose text console activation).
  
  		// If we changed the virtual address, remove the old mapping
  		if (newVideoVirt != 0) {
-@@ -2933,6 +3217,20 @@
+@@ -2933,6 +3221,20 @@
  	graphics_now = gc_graphics_boot && !gc_desire_text;
  	switch (op) {
  	case kPEGraphicsMode:
@@ -544,7 +548,7 @@ immediate -v verbose text console activation).
  		gc_graphics_boot = TRUE;
  		gc_desire_text = FALSE;
  		break;
-@@ -2969,6 +3267,11 @@
+@@ -2969,6 +3271,11 @@
  		gc_enable( !graphics_now );
  		gc_acquired = TRUE;
  		gc_desire_text = FALSE;

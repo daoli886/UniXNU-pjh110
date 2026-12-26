@@ -144,6 +144,15 @@ jobs:
             -name 'unixnu.toml' -o \
             -name 'payload*.img' \
           \) -print -exec cp -f {} artifacts/ \; || true
+          if [ -f artifacts/payload.img ]; then
+            dd if=/dev/zero of=artifacts/pjh110-esp-4k.img bs=1048576 count=60 status=none
+            mformat -i artifacts/pjh110-esp-4k.img -M 4096 -T 15360 -c 1 -v PJH110ESP ::
+            rm -rf /tmp/esp4k-stage && mkdir -p /tmp/esp4k-stage
+            mcopy -s -i artifacts/payload.img ::/EFI /tmp/esp4k-stage/
+            mcopy -s -i artifacts/pjh110-esp-4k.img /tmp/esp4k-stage/EFI ::/
+            rm -rf /tmp/esp4k-stage
+            python3 -c 'import struct; b=open("artifacts/pjh110-esp-4k.img","rb").read(64); assert struct.unpack_from("<H",b,11)[0]==4096, b[:64]'
+          fi
           ls -lh artifacts/
           shasum -a 256 artifacts/* > artifacts/SHA256SUMS.txt || true
           cat artifacts/SHA256SUMS.txt || true
