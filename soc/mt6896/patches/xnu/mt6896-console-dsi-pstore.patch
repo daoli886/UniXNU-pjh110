@@ -466,7 +466,7 @@ immediate -v verbose text console activation).
  	if (gc_initialized && gc_enabled) {
  		VCPUTC_LOCK_LOCK();
  		if (gc_enabled) {
-@@ -1241,6 +1515,31 @@
+@@ -1241,6 +1515,38 @@
  		abandon_preemption_disable_measurement();
  #endif /* SCHED_HYGIENE_DEBUG */
  		VCPUTC_LOCK_UNLOCK();
@@ -505,7 +505,7 @@ immediate -v verbose text console activation).
 +}
 +#endif
 +
-@@ -1263,15 +1562,15 @@
+@@ -1263,15 +1569,15 @@
     1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 2 };
  
  static uint32_t vc_colors[8][4] = {
@@ -529,7 +529,7 @@ immediate -v verbose text console activation).
  };
  
  static uint32_t vc_color_fore = 0;
-@@ -1723,7 +2022,7 @@
+@@ -1723,7 +2029,7 @@
  			break;
  		case 32:
  			for (col = 0; col < 8; col++) {
@@ -538,7 +538,7 @@ immediate -v verbose text console activation).
  			}
  			break;
  		}
-@@ -2895,6 +3194,13 @@
+@@ -2895,6 +3201,13 @@
  		} else {
  			vinfo = new_vinfo;
  		}
@@ -552,7 +552,7 @@ immediate -v verbose text console activation).
  
  		// If we changed the virtual address, remove the old mapping
  		if (newVideoVirt != 0) {
-@@ -2933,6 +3239,20 @@
+@@ -2933,6 +3246,20 @@
  	graphics_now = gc_graphics_boot && !gc_desire_text;
  	switch (op) {
  	case kPEGraphicsMode:
@@ -573,7 +573,7 @@ immediate -v verbose text console activation).
  		gc_graphics_boot = TRUE;
  		gc_desire_text = FALSE;
  		break;
-@@ -2969,6 +3289,11 @@
+@@ -2969,6 +3296,11 @@
  		gc_enable( !graphics_now );
  		gc_acquired = TRUE;
  		gc_desire_text = FALSE;
@@ -599,7 +599,7 @@ immediate -v verbose text console activation).
  #pragma clang diagnostic push
  #pragma clang diagnostic ignored "-Wmissing-noreturn"
  void
-@@ -1171,6 +1176,34 @@
+@@ -1171,6 +1176,35 @@
  	/* track depth of debugger/panic entry */
  	CPUDEBUGGERCOUNT++;
  
