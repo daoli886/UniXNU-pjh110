@@ -43,7 +43,6 @@ command.extend([
     "-Wno-c99-designator",
     "-Wno-reorder-init-list",
     "-Wno-deprecated-enum-enum-conversion",
-    "-Wno-unnecessary-virtual-specifier",
     "-mgeneral-regs-only",
     "-I", str(ROOT / ".cache/xnu-work/osfmk"),
     "-I", str(ROOT / "build/storage-abi/include"),
