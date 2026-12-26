@@ -1,1 +1,3 @@
-# PJH110 device-specific XNU patches
+# iPadOS 17.7.11 XnuPrelink patches (omitting upstream zzz-boot-progress.patch which currently conflicts on bsd_init.c and is unused when CONFIG_XNU_BOOT_PROGRESS is unset)
+component:XnuPrelink/patches/xnu-10063.141.1-security-init.patch
+component:XnuPrelink/patches/xnu-10063.141.1-sparse-index.patch

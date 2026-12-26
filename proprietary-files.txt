@@ -1,0 +1,2 @@
+# Vendor proprietary inputs for OPPO Reno11 5G (PJH110 / MT6896).
+# Extracted files stay in .cache/firmware and are never committed to this repository.
