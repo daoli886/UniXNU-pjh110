@@ -183,7 +183,6 @@ class NativeUfs : public IOService {
 #endif
 	uint64_t                  fTotalBlocks = 0;
 	uint32_t                  fBlockSize   = kBlockBytes;
-	uint8_t                   fTaskTag     = 1U;
 	bool                      fReady       = false;
 
 	uint32_t read32(uint32_t off) const {
@@ -398,13 +397,11 @@ IOReturn NativeUfs::execScsiLocked(uint8_t lun, const uint8_t *cdb, uint32_t cdb
 	bzero(ucd, 0x200U);
 	bzero(trd, 32U);
 
-	// Build UTP Command UPIU (32 bytes at ucd + 0)
-	uint8_t tag = fTaskTag++;
-	if (fTaskTag == 0U) { fTaskTag = 1U; }
+	// Build UTP Command UPIU (32 bytes at ucd + 0); task tag = 0 matches slot 0
 	ucd[0] = 0x01U; // Transaction Type = Command UPIU
 	ucd[1] = (dataLen > 0U) ? (isRead ? 0x40U : 0x20U) : 0x00U;
 	ucd[2] = lun;
-	ucd[3] = tag;
+	ucd[3] = 0U;
 	putBe32(ucd + 12, dataLen);
 	memcpy(ucd + 16, cdb, cdbLen);
 
@@ -446,9 +443,15 @@ IOReturn NativeUfs::execScsiLocked(uint8_t lun, const uint8_t *cdb, uint32_t cdb
 	clock_interval_to_deadline(3000, kMillisecondScale, &deadline);
 	uint32_t spins = 0;
 	while ((read32(kRegUtrldbr) & 1U) != 0U) {
+		uint32_t isVal = read32(kRegIs);
+		if ((isVal & 0x70884U) != 0U) {
+			IOLog("MtkUfs: SCSI op=0x%02x fatal IS=0x%08x HCS=0x%08x\n",
+			      cdb[0], isVal, read32(kRegHcs));
+			return kIOReturnIOError;
+		}
 		if (mach_absolute_time() >= deadline) {
 			IOLog("MtkUfs: SCSI op=0x%02x timeout (IS=0x%08x HCS=0x%08x)\n",
-			      cdb[0], read32(kRegIs), read32(kRegHcs));
+			      cdb[0], isVal, read32(kRegHcs));
 			return kIOReturnTimeout;
 		}
 		if (spins < 128U) {
@@ -480,16 +483,17 @@ IOReturn NativeUfs::execScsiLocked(uint8_t lun, const uint8_t *cdb, uint32_t cdb
 
 void NativeUfs::inspectGptLocked()
 {
-	// Read LBA 1 (GPT Header) + LBA 2..5 (first 128 GPT entries = 16 KiB)
+	// Step 1: Read LBA 1 (GPT Header, 1 x 4 KiB)
 	uint8_t cdb[10];
 	bzero(cdb, sizeof(cdb));
 	cdb[0] = 0x28U; // READ(10)
 	putBe32(cdb + 2, 1U);
-	putBe16(cdb + 7, 5U); // 5 x 4 KiB = 20 KiB
+	putBe16(cdb + 7, 1U);
 
+	IOLog("MtkUfs: GPT step1 READ10 LBA=1 (4 KiB)\n");
 	uint8_t scsi = 0;
-	if (execScsiLocked(kMtkUfsMainLun, cdb, 10U, 5U * kBlockBytes, true, &scsi) != kIOReturnSuccess) {
-		IOLog("MtkUfs: GPT read failed\n");
+	if (execScsiLocked(kMtkUfsMainLun, cdb, 10U, kBlockBytes, true, &scsi) != kIOReturnSuccess) {
+		IOLog("MtkUfs: GPT LBA1 read failed\n");
 		return;
 	}
 
@@ -511,12 +515,23 @@ void NativeUfs::inspectGptLocked()
 	if (entrySize != 128U) {
 		return;
 	}
+
+	// Step 2: Read LBA 2..5 (first 128 GPT entries = 16 KiB)
+	bzero(cdb, sizeof(cdb));
+	cdb[0] = 0x28U; // READ(10)
+	putBe32(cdb + 2, 2U);
+	putBe16(cdb + 7, 4U);
+	if (execScsiLocked(kMtkUfsMainLun, cdb, 10U, 4U * kBlockBytes, true, &scsi) != kIOReturnSuccess) {
+		IOLog("MtkUfs: GPT LBA2..5 read failed\n");
+		return;
+	}
+
 	uint32_t maxCheck = (4U * kBlockBytes) / 128U;
 	if (numEntries < maxCheck) { maxCheck = numEntries; }
 
 	uint32_t populated = 0;
 	for (uint32_t i = 0; i < maxCheck; ++i) {
-		const uint8_t *e = fDataVa + kBlockBytes + i * 128U;
+		const uint8_t *e = fDataVa + i * 128U;
 		uint64_t startLba = getLe64(e + 32);
 		uint64_t endLba   = getLe64(e + 40);
 		if (startLba == 0 && endLba == 0) { continue; }

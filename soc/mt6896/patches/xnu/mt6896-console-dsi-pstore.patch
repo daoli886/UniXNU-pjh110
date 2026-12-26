@@ -466,7 +466,7 @@ immediate -v verbose text console activation).
  	if (gc_initialized && gc_enabled) {
  		VCPUTC_LOCK_LOCK();
  		if (gc_enabled) {
-@@ -1241,6 +1515,13 @@
+@@ -1241,6 +1515,31 @@
  		abandon_preemption_disable_measurement();
  #endif /* SCHED_HYGIENE_DEBUG */
  		VCPUTC_LOCK_UNLOCK();
@@ -480,7 +480,32 @@ immediate -v verbose text console activation).
  	}
  }
  
-@@ -1263,15 +1544,15 @@
++#if defined(__arm64__)
++extern void mt6896_panic_putc(char c);
++extern void mt6896_panic_flush(void);
++
++void
++mt6896_panic_putc(char c)
++{
++	mt6896_pstore_putc(c);
++	if (gc_initialized && gc_enabled) {
++		vc_putchar(c);
++		if (c == '\n') {
++			mt6896_dsi_present(true);
++		}
++	}
++}
++
++void
++mt6896_panic_flush(void)
++{
++	if (gc_initialized && gc_enabled) {
++		mt6896_dsi_present(true);
++	}
++}
++#endif
++
+@@ -1263,15 +1562,15 @@
     1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 2 };
  
  static uint32_t vc_colors[8][4] = {
@@ -504,7 +529,7 @@ immediate -v verbose text console activation).
  };
  
  static uint32_t vc_color_fore = 0;
-@@ -1723,7 +2004,7 @@
+@@ -1723,7 +2022,7 @@
  			break;
  		case 32:
  			for (col = 0; col < 8; col++) {
@@ -513,7 +538,7 @@ immediate -v verbose text console activation).
  			}
  			break;
  		}
-@@ -2895,6 +3176,13 @@
+@@ -2895,6 +3194,13 @@
  		} else {
  			vinfo = new_vinfo;
  		}
@@ -527,7 +552,7 @@ immediate -v verbose text console activation).
  
  		// If we changed the virtual address, remove the old mapping
  		if (newVideoVirt != 0) {
-@@ -2933,6 +3221,20 @@
+@@ -2933,6 +3239,20 @@
  	graphics_now = gc_graphics_boot && !gc_desire_text;
  	switch (op) {
  	case kPEGraphicsMode:
@@ -548,7 +573,7 @@ immediate -v verbose text console activation).
  		gc_graphics_boot = TRUE;
  		gc_desire_text = FALSE;
  		break;
-@@ -2969,6 +3271,11 @@
+@@ -2969,6 +3289,11 @@
  		gc_enable( !graphics_now );
  		gc_acquired = TRUE;
  		gc_desire_text = FALSE;
@@ -560,3 +585,53 @@ immediate -v verbose text console activation).
  		break;
  
  	case kPEDisableScreen:
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1126,6 +1126,11 @@
+ }
+ #endif /* defined (__x86_64__) */
+ 
++#if defined(__arm64__)
++extern void mt6896_panic_putc(char c);
++extern void mt6896_panic_flush(void);
++#endif
++
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wmissing-noreturn"
+ void
+@@ -1171,6 +1176,34 @@
+ 	/* track depth of debugger/panic entry */
+ 	CPUDEBUGGERCOUNT++;
+ 
++#if defined(__arm64__)
++	if (CPUDEBUGGERCOUNT == 1) {
++		static char mt6896_pbuf[192];
++		int n = snprintf(mt6896_pbuf, sizeof(mt6896_pbuf),
++		    "\n*** MT6896 PANIC cpu=%d caller=0x%lx: ",
++		    cpu_number(), panic_caller);
++		for (int i = 0; i < n && i < (int)sizeof(mt6896_pbuf); ++i) {
++			mt6896_panic_putc(mt6896_pbuf[i]);
++		}
++		if (panic_format_str != NULL) {
++			if (panic_args != NULL) {
++				va_list copy;
++				va_copy(copy, *panic_args);
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wformat-nonliteral"
++				_doprnt(panic_format_str, &copy, mt6896_panic_putc, 0);
++#pragma clang diagnostic pop
++				va_end(copy);
++			} else {
++				for (const char *p = panic_format_str; *p != '\0'; ++p) {
++					mt6896_panic_putc(*p);
++				}
++			}
++		}
++		mt6896_panic_putc('\n');
++		mt6896_panic_flush();
++	}
++#endif
++
+ 	/* emit a tracepoint as early as possible in case of hang */
+ 	SOCD_TRACE_XNU(PANIC, PACK_2X32(VALUE(cpu_number()), VALUE(CPUDEBUGGERCOUNT)), VALUE(panic_options_mask), ADDR(panic_format_str), ADDR(panic_caller));
+ 
