@@ -87,18 +87,19 @@ evidence = []
 
 [[area]]
 id = "display"
-status = "implemented"
+status = "device-verified"
 components = []
 paths = ["soc/mt6896/patches/xnu/mt6896-console-dsi-pstore.patch", "scripts/make-pjh110-adt.py"]
 inputs = ["1080x2412 AMOLED command-mode panel (stride 4352 B, 1088 px, ARGB8888/RGBX at 0xFE1A0000) driven by MT6896 dual-pipe OVL0+OVL2+RDMA0 (left 540 px) + OVL3_2L+OVL1+RDMA2 (right 540 px) + DSC0 + MUTEX0/1 + DSI0 (0x2C)."]
 configuration = ["UEFI SimpleFbDxe initializes the dual-pipe display path and hands off 0xFE1A0000; soc/mt6896/patches/xnu/mt6896-console-dsi-pstore.patch enables early -v video console with opaque 0xFF alpha and 30 Hz / panic-sync MT6896 DSI 0x2C frame present."]
 procedure = ["Keep UEFI dual-pipe configuration alive across ExitBootServices; build upstream XNU with mt6896-console-dsi-pstore.patch and verify live console output on device."]
-findings = ["MT6896 command-mode OLED freezes on the last UEFI frame after ExitBootServices unless XNU triggers DSI0 0x2C updates.", "Dual 540 px pipes with right-half address base + 540*4 are mandatory; single 1080 px pipe freezes the lower half.", "Upstream XNU vc_colors leaves alpha=0x00 on 32-bit pixels and defers text console until vcattach; setting alpha=0xFF and enabling text mode on -v brings up live console output in PE_create_console."]
+findings = ["MT6896 command-mode OLED freezes on the last UEFI frame after ExitBootServices unless XNU triggers DSI0 0x2C updates.", "Dual 540 px pipes with right-half address base + 540*4 are mandatory; single 1080 px pipe freezes the lower half.", "Upstream XNU vc_colors leaves alpha=0x00 on 32-bit pixels and defers text console until vcattach; setting alpha=0xFF and enabling text mode on -v brings up live console output in PE_create_console.", "Verified on live PJH110 (CI run 51893549393): panel scrolled Darwin Kernel Version 23.6.0 console text continuously through pmap_startup, IOKit, AMFI/Sandbox, APFS and Skywalk self-tests up to the root IOMedia wait."]
 completion = ["Upstream XNU console and MobileFramebuffer present frames reliably on the command-mode panel."]
-limits = ["MT6896 DSI 0x2C console present is implemented and pending first live-device verification on upstream ipados-17.7.11."]
-next_action = ["Boot the CI-built upstream ipados-17.7.11 kernel with mt6896-console-dsi-pstore.patch on PJH110 and verify live on-screen console output."]
+limits = ["Console text rendering and DSI 0x2C present verified through IOKit root-device wait; MobileFramebuffer userspace display pipeline is not yet connected."]
+next_action = ["Attach a root volume so XNU boots further, and evaluate AppleMobileFramebuffer / display handoff for userspace."]
 evidence = [
   { kind = "source", reference = "soc/mt6896/patches/xnu/mt6896-console-dsi-pstore.patch", result = "MT6896 dual-pipe DSI 0x2C video console present and opaque alpha patch for upstream XNU." },
+  { kind = "device", command = "fastboot -s UO6LAACI8DMFNR5H boot uefi-pjh110-rawboot.img (boot_b staged with 4K FAT16 pjh110-esp-ipados17-pramfix.img); live on-screen Darwin console observed and console-ramoops-0 captured initialize_screen b=FE1A00 + Darwin Kernel Version 23.6.0", revision = "4ddccfd9a6315d82a006d81ca1c8f1ca5827e8c1", reference = "https://github.com/daoli886/UniXNU-pjh110/actions/runs/51893549393", result = "Live AMOLED scrolled upstream XNU 23.6.0 (Darwin 23.6.0) console output through IOKit/AMFI/Sandbox/APFS/Skywalk up to root IOMedia wait." },
 ]
 
 [[area]]
@@ -190,16 +191,17 @@ evidence = [
 
 [[area]]
 id = "diagnostics"
-status = "implemented"
+status = "device-verified"
 components = []
 paths = ["porting.toml", "soc/mt6896/patches/xnu/mt6896-console-dsi-pstore.patch"]
 inputs = ["UEFI native USB CDC-ACM live serial (MtkUsbLogDxe, VID 0x1D6B / PID 0x0104, 64 KiB circular ULOG ring at 0x48170000, !RB remote cold reboot), Android ramoops pstore at 0x480AF000 (DBGC ring, 256 KiB)."]
 configuration = ["UEFI streams complete PrePi/DXE/UniXNU/DarwinBoot logs to host COMx and flushes before ExitBootServices; mt6896-console-dsi-pstore.patch registers 0x480AF000 ramoops pstore as an XNU pe_serial backend and mirrors vcputc output into it."]
-procedure = ["Capture COMx during fastboot boot through ExitBootServices; after rebooting to stock ColorOS, read /sys/fs/pstore/console-ramoops-0 via adb shell su; validate porting.toml via porting-record.yml CI."]
-findings = ["No external UART pads are required for UEFI/DarwinBoot diagnostics once MtkUsbLogDxe is active.", "Registering 0x480AF000 pstore in pe_serial.c before the soc_base==0 early return captures both PE_kputc/kprintf and panic logs without switching the console away from video."]
+procedure = ["Capture COMx during fastboot boot through ExitBootServices; after rebooting to stock ColorOS (or OPPO Recovery), read /sys/fs/pstore/console-ramoops-0 (or Skyward /skyward/run/logs/*/pstore/console-ramoops-0); validate porting.toml via porting-record.yml CI."]
+findings = ["No external UART pads are required for UEFI/DarwinBoot diagnostics once MtkUsbLogDxe is active.", "Registering 0x480AF000 pstore in pe_serial.c before the soc_base==0 early return captures both PE_kputc/kprintf and panic logs without switching the console away from video.", "Two live-device pstore readbacks verified: run 1 captured 800-byte Data Abort panic trace at PE_create_console; run 2 Skyward 0.6.1 archived a 17,316-byte console-ramoops-0 containing Darwin Kernel Version 23.6.0 through IOKit root-media wait (Waiting on IOMedia UID=04769D26-2CA0-4825-B443-E2E5F88300F2), matching board.toml root_match_volume_uuid. Concurrent kprintf and video-console mirror writes cause doubled characters."]
 completion = ["Both UEFI/DarwinBoot USB logging and XNU early console/pstore logging capture full boot traces."]
-limits = ["Early panic register dump written to 0x480AF000 DBGC ring was verified via /sys/fs/pstore/console-ramoops-0 on stock ColorOS; concurrent kprintf + video console mirror writes cause doubled/interleaved characters."]
-next_action = ["Continue booting past PE_create_console on upstream ipados-17.7.11 and capture full XNU boot log from console-ramoops-0."]
+limits = ["Without /pram, check_for_panic_log leaves gPanicBase NULL and XNU logs debug_log_init Error messages; debug=0x14e includes DB_ARP (0x40) causing automatic reboot on root-mount panic."]
+next_action = ["Supply a reserved /pram node for native panic logs and remove DB_ARP from debug boot args to keep panic screens on display."]
 evidence = [
   { kind = "source", reference = "soc/mt6896/patches/xnu/mt6896-console-dsi-pstore.patch", result = "MT6896 ramoops pstore serial backend and video console mirror." },
+  { kind = "device", command = "adb pull /skyward/run/logs/20261226-121344/pstore/console-ramoops-0 (after XNU boot from fastboot UEFI into iPadOS 17.7.11 and subsequent reset into OPPO Recovery)", revision = "4ddccfd9a6315d82a006d81ca1c8f1ca5827e8c1", reference = "https://github.com/daoli886/UniXNU-pjh110/actions/runs/51893549393", result = "Retrieved 17,316-byte console-ramoops-0 showing full XNU 23.6.0 boot through pmap/vm zones, IOKit, NVRAM proxy, AMFI, Sandbox, APFS, Skywalk self-tests, cpu_start 1..3, ending at root IOMedia wait." },
 ]
