@@ -599,12 +599,13 @@
 
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
-@@ -521,8 +521,11 @@
+@@ -520,9 +520,12 @@
+  * @param str The string of characters to print.
   * @param size The number of characters in `str` to print.
   */
- void
 +extern void mt6896_usb_console_write(const char *str, int size);
 +
+ void
  console_write(char *str, int size)
  {
 +	if (str != NULL && size > 0) { mt6896_usb_console_write(str, size); }
