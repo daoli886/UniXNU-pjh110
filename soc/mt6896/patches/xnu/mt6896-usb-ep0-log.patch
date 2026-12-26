@@ -1,6 +1,6 @@
 --- a/pexpert/arm/pe_serial.c
 +++ b/pexpert/arm/pe_serial.c
-@@ -799,6 +799,587 @@
+@@ -799,6 +799,583 @@
  	mt6896_pstore_write_byte((uint8_t)c);
  }
  
@@ -57,7 +57,6 @@
 +
 +static char xu_ring[XU_RING_SIZE];
 +static uint64_t xu_ring_total = 0;
-+static uint32_t xu_ring_lock = 0;
 +static uint32_t xu_poll_lock = 0;
 +static uint8_t xu_control[XU_LOG_BATCH_FRAME];
 +static unsigned xu_transferred, xu_wanted, xu_in_length;
@@ -147,15 +146,12 @@
 +}
 +
 +static void xu_puts_n(const char *text, unsigned n) {
-+    while (__atomic_exchange_n(&xu_ring_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {
-+        __asm__ volatile("yield");
-+    }
 +    for (unsigned i = 0; i < n; ++i) {
-+        uint64_t idx = xu_ring_total % XU_RING_SIZE;
-+        xu_ring[idx] = text[i];
-+        xu_ring_total = (xu_ring_total == 0xFFFFFFFFFFFFFFFFULL) ? 0xFFFFFFFFFFFFFFFFULL : xu_ring_total + 1U;
++        uint64_t idx = __atomic_fetch_add(&xu_ring_total, 1U, __ATOMIC_RELAXED);
++        if (idx != 0xFFFFFFFFFFFFFFFFULL) {
++            xu_ring[idx % XU_RING_SIZE] = (uint8_t)text[i];
++        }
 +    }
-+    __atomic_store_n(&xu_ring_lock, 0U, __ATOMIC_RELEASE);
 +}
 +
 +static void xu_log_hex(const char *label, uint64_t value) {
@@ -588,7 +584,7 @@
  static void
  mt6896_pstore_init(void)
  {
-@@ -831,6 +1412,7 @@
+@@ -831,6 +1408,7 @@
  			*size  = 0U;
  			*sig   = MT6896_PSTORE_SIG;
  			__asm__ volatile ("dsb sy" ::: "memory");
@@ -621,21 +617,17 @@
  		return;
  	}
 
---- a/osfmk/arm64/cpu.c
-+++ b/osfmk/arm64/cpu.c
-@@ -487,6 +487,7 @@
-  *	Routine:	cpu_idle
-  *	Function:
-  */
+--- a/osfmk/arm/rtclock.c
++++ b/osfmk/arm/rtclock.c
+@@ -162,9 +162,11 @@
+ }
+ 
+ 
 +extern void mt6896_usb_poll(void);
- void __attribute__((noreturn))
- cpu_idle(void)
+ uint64_t
+ mach_absolute_time(void)
  {
-@@ -599,6 +600,7 @@
- 		// <rdar://problem/15827409> CPU1 Stuck in WFIWT Because of MMU Prefetch
- 		typhoon_prepare_for_wfi();
- #endif
-+		mt6896_usb_poll();
- 		__builtin_arm_dsb(DSB_SY);
- #if HAS_RETENTION_STATE
- 		arm64_retention_wfi();
++	mt6896_usb_poll();
+ #if DEVELOPMENT || DEBUG
+ 	if (__improbable(timebase_validation)) {
+ #if __ARM_ARCH_8_6__ || HAS_ACNTVCT
