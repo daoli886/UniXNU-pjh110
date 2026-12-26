@@ -43,7 +43,7 @@ include_dirs = ["soc:dts"]
 
 [payload]
 volume = "PJH110ESP"
-size_mib = 32
+size_mib = 60
 loader = "files"
 title = "UniXNU - OPPO Reno11 (PJH110)"
 kernel_args = [

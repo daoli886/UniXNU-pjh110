@@ -104,6 +104,17 @@ jobs:
           restore-keys: |
             unixnu-feeds-ipados17-
 
+      - name: Cache XNU build objects and kernel SDK
+        uses: actions/cache@v4
+        with:
+          path: |
+            UniXNU/out/pjh110/ipados-17.7.11-21H461/pjh110/tree/build/xnu
+            UniXNU/out/pjh110/ipados-17.7.11-21H461/pjh110/tree/.cache/fakeroot
+            UniXNU/out/pjh110/ipados-17.7.11-21H461/pjh110/kernel
+          key: unixnu-xnu-obj-${{ inputs.runner || 'macos-15-intel' }}-${{ hashFiles('device/configs/**', 'device/patches/**', 'device/soc/**/patches/**', 'device/soc/**/configs/**') }}
+          restore-keys: |
+            unixnu-xnu-obj-${{ inputs.runner || 'macos-15-intel' }}-
+
       - name: Configure and fetch UniXNU sources
         run: |
           python3 UniXNU/unixnu defconfig pjh110_defconfig -D device
@@ -122,23 +133,26 @@ jobs:
           python3 UniXNU/unixnu build payload -D device
 
       - name: Collect build outputs
+        if: always()
         run: |
           mkdir -p artifacts
-          find UniXNU/out/pjh110 -maxdepth 5 \( \
+          find UniXNU/out/pjh110 -maxdepth 6 \( \
             -name 'kernel.macho*' -o \
             -name '*.dtb' -o \
             -name '*.adt' -o \
             -name '*.trustcache' -o \
             -name 'unixnu.toml' -o \
-            -name 'mach.development.*' \
-          \) -print -exec cp -f {} artifacts/ \;
+            -name 'payload*.img' \
+          \) -print -exec cp -f {} artifacts/ \; || true
           ls -lh artifacts/
           shasum -a 256 artifacts/* > artifacts/SHA256SUMS.txt || true
           cat artifacts/SHA256SUMS.txt || true
 
       - name: Upload kernel & payload artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: pjh110-ipados17-kernel-${{ github.run_number }}
           path: artifacts/
           retention-days: 14
+          if-no-files-found: warn
