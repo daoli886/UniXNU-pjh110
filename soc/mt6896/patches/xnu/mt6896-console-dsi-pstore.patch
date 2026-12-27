@@ -597,36 +597,43 @@ immediate -v verbose text console activation).
  #pragma clang diagnostic push
  #pragma clang diagnostic ignored "-Wmissing-noreturn"
  void
-@@ -1171,6 +1176,35 @@
+@@ -1171,6 +1176,42 @@
  	/* track depth of debugger/panic entry */
  	CPUDEBUGGERCOUNT++;
  
 +#if defined(__arm64__)
-+	if (CPUDEBUGGERCOUNT == 1) {
-+		static char mt6896_pbuf[192];
-+		int n = snprintf(mt6896_pbuf, sizeof(mt6896_pbuf),
-+		    "\n*** MT6896 PANIC cpu=%d caller=0x%lx: ",
-+		    cpu_number(), panic_caller);
-+		for (int i = 0; i < n && i < (int)sizeof(mt6896_pbuf); ++i) {
-+			mt6896_panic_putc(mt6896_pbuf[i]);
-+		}
-+		if (panic_format_str != NULL) {
-+			if (panic_args != NULL) {
-+				va_list copy;
-+				va_copy(copy, *panic_args);
++	{
++		static int mt6896_panic_print_lock;
++		static int mt6896_panic_print_done;
++		if (__atomic_exchange_n(&mt6896_panic_print_done, 1, __ATOMIC_ACQ_REL) == 0) {
++			while (__atomic_exchange_n(&mt6896_panic_print_lock, 1, __ATOMIC_ACQ_REL) != 0) {
++			}
++			static char mt6896_pbuf[192];
++			int n = snprintf(mt6896_pbuf, sizeof(mt6896_pbuf),
++			    "\n*** MT6896 PANIC cpu=%d caller=0x%lx: ",
++			    cpu_number(), panic_caller);
++			for (int i = 0; i < n && i < (int)sizeof(mt6896_pbuf); ++i) {
++				mt6896_panic_putc(mt6896_pbuf[i]);
++			}
++			if (panic_format_str != NULL) {
++				if (panic_args != NULL) {
++					va_list copy;
++					va_copy(copy, *panic_args);
 +#pragma clang diagnostic push
 +#pragma clang diagnostic ignored "-Wformat-nonliteral"
-+				_doprnt(panic_format_str, &copy, mt6896_panic_putc, 0);
++					_doprnt(panic_format_str, &copy, mt6896_panic_putc, 0);
 +#pragma clang diagnostic pop
-+				va_end(copy);
-+			} else {
-+				for (const char *p = panic_format_str; *p != '\0'; ++p) {
-+					mt6896_panic_putc(*p);
++					va_end(copy);
++				} else {
++					for (const char *p = panic_format_str; *p != '\0'; ++p) {
++						mt6896_panic_putc(*p);
++					}
 +				}
 +			}
++			mt6896_panic_putc('\n');
++			mt6896_panic_flush();
++			__atomic_store_n(&mt6896_panic_print_lock, 0, __ATOMIC_RELEASE);
 +		}
-+		mt6896_panic_putc('\n');
-+		mt6896_panic_flush();
 +	}
 +#endif
 +
