@@ -59,6 +59,11 @@ kernel_args = [
   "smp=1",
   "armcpu-self-ipi=1",
   "diag=1",
+  # With this arg, the first panic dumps its text + ArmCpu stats to the pstore
+  # ring (0x480AF000), waits ~2 s, then does PSCI SYSTEM_RESET for a warm reboot
+  # so the pstore can be read via adb on the next boot (console output was lost
+  # to SMP console races). The reset only happens on panic.
+  "mt6896-panic-reset=1",
 ]
 
 [payload.adt]

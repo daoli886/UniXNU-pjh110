@@ -1,6 +1,66 @@
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
-@@ -1206,6 +1206,18 @@
+@@ -1175,6 +1175,59 @@
+ 
+ 	/* track depth of debugger/panic entry */
+ 	CPUDEBUGGERCOUNT++;
++#if defined(__arm64__)
++	{
++		static int mt6896_pr_once;
++		unsigned mt6896_pr = 0;
++		if (PE_parse_boot_argn("mt6896-panic-reset", &mt6896_pr, sizeof(mt6896_pr)) && mt6896_pr == 1 &&
++		    __atomic_exchange_n(&mt6896_pr_once, 1, __ATOMIC_ACQ_REL) == 0) {
++			extern void mt6896_pstore_putc(char);
++			extern unsigned armcpu_stats_row(unsigned, char *, unsigned);
++			static char mt6896_prbuf[192];
++			int n = snprintf(mt6896_prbuf, sizeof(mt6896_prbuf),
++			    "\n*** MT6896 PSTORE-PANIC cpu=%d caller=0x%lx: ", cpu_number(), panic_caller);
++			for (int i = 0; i < n && i < (int)sizeof(mt6896_prbuf); ++i) {
++				mt6896_pstore_putc(mt6896_prbuf[i]);
++			}
++			if (panic_format_str != NULL) {
++				if (panic_args != NULL) {
++					va_list copy;
++					va_copy(copy, *panic_args);
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wformat-nonliteral"
++					_doprnt(panic_format_str, &copy, mt6896_pstore_putc, 0);
++#pragma clang diagnostic pop
++					va_end(copy);
++				} else {
++					for (const char *p = panic_format_str; *p != '\0'; ++p) {
++						mt6896_pstore_putc(*p);
++					}
++				}
++			}
++			mt6896_pstore_putc('\n');
++			{
++				char mt6896_srow[320];
++				for (unsigned mt6896_si = 0; mt6896_si < 24; mt6896_si++) {
++					mt6896_srow[0] = '\0';
++					if (armcpu_stats_row(mt6896_si, mt6896_srow, sizeof(mt6896_srow)) == 0) { break; }
++					for (const char *mt6896_sp = mt6896_srow; *mt6896_sp != '\0'; ++mt6896_sp) {
++						mt6896_pstore_putc(*mt6896_sp);
++					}
++					mt6896_pstore_putc('\n');
++				}
++			}
++			/* ~2 s delay, then PSCI SYSTEM_RESET (0x84000009, smc) for a warm reboot that keeps the pstore ring */
++			{
++				uint64_t hz = 0, start = 0, now = 0;
++				__asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (hz));
++				__asm__ volatile ("mrs %0, cntpct_el0" : "=r" (start));
++				do { __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (now)); } while (hz != 0 && (now - start) < 2ULL * hz);
++				register uint64_t x0 __asm__ ("x0") = 0x84000009ULL;
++				__asm__ volatile ("smc #0" : "+r" (x0) :: "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++			}
++		}
++	}
++#endif
+ 
+ #if defined(__arm64__)
+ 	{
+@@ -1206,6 +1259,18 @@
  				}
  			}
  			mt6896_panic_putc('\n');
