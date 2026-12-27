@@ -1,14 +1,36 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index d9b30eb..489e2e8 100644
+index d9b30eb..aa8972c 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8170,6 +8170,60 @@ static const char * init_programs[] = {
+@@ -8170,6 +8170,82 @@ static const char * init_programs[] = {
   * 3		2		NA		/usr/appleinternal/sbin/launchd.development
   * 4		3		1		/sbin/launchd
   */
 +extern int mtk_systemos_device_path(char *out, size_t size);
 +extern uint64_t dyld_flags;
 +extern void commpage_update_dyld_flags(uint64_t);
++extern void mt6896_pstore_putc(char c);
++extern void IOSleep(unsigned int);
++
++static void
++mtk_autoreset_thread(void *param, wait_result_t wr)
++{
++	static const char msg[] = "\n*** MT6896 AUTORESET: kernel alive 30s after launchd start\n";
++	const char *p;
++	(void)param;
++	(void)wr;
++	IOSleep(30000);
++	for (p = msg; *p != '\0'; ++p) {
++		mt6896_pstore_putc(*p);
++	}
++	{
++		register uint64_t x0 __asm__ ("x0") = 0x84000009ULL;
++		__asm__ volatile ("smc #0" : "+r" (x0) :: "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	}
++	for (;;) {
++		__asm__ volatile ("wfe");
++	}
++}
 +
 +static int
 +mtk_systemos_mount(proc_t p, user_addr_t scratch)
@@ -63,7 +85,7 @@ index d9b30eb..489e2e8 100644
  void
  load_init_program(proc_t p)
  {
-@@ -8189,6 +8243,12 @@ load_init_program(proc_t p)
+@@ -8189,6 +8265,24 @@ load_init_program(proc_t p)
  	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
  	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
  #endif
@@ -71,6 +93,18 @@ index d9b30eb..489e2e8 100644
 +		int systemos_error = mtk_systemos_mount(p, (user_addr_t)scratch_addr);
 +		if (systemos_error != 0) {
 +			printf("load_init_program: SystemOS mount failed: %d\n", systemos_error);
++		} else {
++			static int mtk_autoreset_armed;
++			if (!mtk_autoreset_armed) {
++				thread_t mtk_thread = THREAD_NULL;
++				if (kernel_thread_start(mtk_autoreset_thread, NULL, &mtk_thread) == KERN_SUCCESS) {
++					mtk_autoreset_armed = 1;
++					thread_deallocate(mtk_thread);
++					printf("mtk_systemos_mount: 30s kernel autoreset heartbeat armed\n");
++				} else {
++					printf("mtk_systemos_mount: autoreset heartbeat start failed\n");
++				}
++			}
 +		}
 +	}
  #if CONFIG_MEMORYSTATUS

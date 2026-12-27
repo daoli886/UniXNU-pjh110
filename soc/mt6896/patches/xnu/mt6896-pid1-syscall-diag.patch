@@ -1,0 +1,24 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 8a1ec42..c1448a4 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -150,6 +150,19 @@ unix_syscall(
+ #endif
+ 	pid = proc_pid(proc);
+ 
++	if (pid == 1) {
++		static unsigned int mtk_pid1_syscalls;
++		unsigned int mtk_n = __atomic_fetch_add(&mtk_pid1_syscalls, 1U, __ATOMIC_RELAXED);
++		if (mtk_n < 200U) {
++			printf("MTK_PID1[%u] code=%u a0=0x%llx a1=0x%llx a2=0x%llx a3=0x%llx\n",
++			    mtk_n, (unsigned int)code,
++			    (unsigned long long)uthread->uu_arg[0],
++			    (unsigned long long)uthread->uu_arg[1],
++			    (unsigned long long)uthread->uu_arg[2],
++			    (unsigned long long)uthread->uu_arg[3]);
++		}
++	}
++
+ #ifdef CONFIG_IOCOUNT_TRACE
+ 	uthread->uu_iocount = 0;
+ 	uthread->uu_vpindex = 0;
