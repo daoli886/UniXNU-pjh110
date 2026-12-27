@@ -130,7 +130,13 @@ jobs:
       - name: Build payload (ADT + TrustCache)
         if: ${{ inputs.build_payload != false }}
         run: |
-          python3 UniXNU/unixnu build payload -D device
+          # Extract the two original 21H461 trust caches from the IPSW (cached
+          # under UniXNU/out/ipsw) and bundle them for DarwinBoot/AMFI.
+          STATIC=$(python3 UniXNU/unixnu ipsw fetch StaticTrustCache -D device | tail -n 1)
+          SYSTEM=$(python3 UniXNU/unixnu ipsw fetch 'Cryptex1,SystemTrustCache' -D device | tail -n 1)
+          test -f "$STATIC" && test -f "$SYSTEM"
+          python3 UniXNU/scripts/bundle-ipsw-trust.py "$RUNNER_TEMP/pjh110-trust.bundle" "$STATIC" "$SYSTEM"
+          python3 UniXNU/unixnu build payload -D device --trust-cache "$RUNNER_TEMP/pjh110-trust.bundle"
 
       - name: Collect build outputs
         if: always()
