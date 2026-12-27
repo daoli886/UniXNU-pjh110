@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index 8a1ec42..c1448a4 100644
+index 8a1ec42..f4a41a1 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -150,6 +150,19 @@ unix_syscall(
@@ -9,7 +9,7 @@ index 8a1ec42..c1448a4 100644
 +	if (pid == 1) {
 +		static unsigned int mtk_pid1_syscalls;
 +		unsigned int mtk_n = __atomic_fetch_add(&mtk_pid1_syscalls, 1U, __ATOMIC_RELAXED);
-+		if (mtk_n < 200U) {
++		if (mtk_n < 400U) {
 +			printf("MTK_PID1[%u] code=%u a0=0x%llx a1=0x%llx a2=0x%llx a3=0x%llx\n",
 +			    mtk_n, (unsigned int)code,
 +			    (unsigned long long)uthread->uu_arg[0],
@@ -22,3 +22,19 @@ index 8a1ec42..c1448a4 100644
  #ifdef CONFIG_IOCOUNT_TRACE
  	uthread->uu_iocount = 0;
  	uthread->uu_vpindex = 0;
+@@ -180,6 +193,15 @@ unix_syscall(
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
++	if (pid == 1) {
++		static unsigned int mtk_pid1_returns;
++		unsigned int mtk_r = __atomic_fetch_add(&mtk_pid1_returns, 1U, __ATOMIC_RELAXED);
++		if (mtk_r < 400U) {
++			printf("MTK_PID1R[%u] code=%u err=%d rv0=0x%llx\n",
++			    mtk_r, (unsigned int)code, error,
++			    (unsigned long long)uthread->uu_rval[0]);
++		}
++	}
+ 
+ #if CONFIG_MACF
+ skip_syscall:
