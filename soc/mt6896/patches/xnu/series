@@ -1,6 +1,7 @@
 # MT6896 SoC XNU patches
 mt6896-armcpu-weak-hooks.patch
 mt6896-smp-8cpu-clusters.patch
+mt6896-smp-single-pset.patch
 mt6896-console-dsi-pstore.patch
 mt6896-panic-log-dt.patch
 mt6896-wdt-disable.patch

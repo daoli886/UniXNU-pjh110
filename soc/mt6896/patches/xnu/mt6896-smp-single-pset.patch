@@ -1,0 +1,11 @@
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -2757,7 +2757,7 @@
+ 	.processor_runq_stats_count_sum                 = sched_clutch_runq_stats_count_sum,
+ 	.processor_bound_count                          = sched_clutch_processor_bound_count,
+ 	.thread_update_scan                             = sched_clutch_thread_update_scan,
+-	.multiple_psets_enabled                         = TRUE,
++	.multiple_psets_enabled                         = FALSE, /* MT6896: share pset0 across both clusters; Clutch multi-pset steal stub double-locks sched_lock */
+ 	.sched_groups_enabled                           = FALSE,
+ 	.avoid_processor_enabled                        = TRUE,
+ 	.thread_avoid_processor                         = sched_clutch_thread_avoid_processor,
