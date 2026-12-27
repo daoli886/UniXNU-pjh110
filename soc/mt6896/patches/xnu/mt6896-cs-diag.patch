@@ -1,0 +1,43 @@
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index 76c97a9..4f3b2b9 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -5079,6 +5079,11 @@ ubc_cs_blob_add(
+ out:
+ 	if (error) {
+ 		if (error != EAGAIN) {
++			const char *mtk_cs_name = vnode_getname_printable(vp);
++			printf("MTK_CS_BLOB_ADD error=%d file=%s\n", error, mtk_cs_name ? mtk_cs_name : "(null)");
++			if (mtk_cs_name) {
++				vnode_putname_printable(mtk_cs_name);
++			}
+ 			printf("check_signature[pid: %d]: error = %d\n", proc_getpid(current_proc()), error);
+ 		}
+ 
+@@ -5847,6 +5852,12 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+ 			offset = chunk + block;
+ 			expected = hashes(cd, (uint32_t)(offset >> 14), md->cs_size, lower, upper);
+ 			if (expected == NULL) {
++				const char *mtk_cs_name = vnode_getname_printable(vp);
++				printf("MTK_CS_N4K expected-null file=%s off=0x%llx limit=0x%llx\n",
++				    mtk_cs_name ? mtk_cs_name : "(null)", (unsigned long long)offset, (unsigned long long)limit);
++				if (mtk_cs_name) {
++					vnode_putname_printable(mtk_cs_name);
++				}
+ 				error = EBADEXEC;
+ 				goto out;
+ 			}
+@@ -5854,6 +5865,13 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+ 			md->cs_update(&ctx, data, length);
+ 			md->cs_final(digest, &ctx);
+ 			if (bcmp(expected, digest, md->cs_size)) {
++				const char *mtk_cs_name = vnode_getname_printable(vp);
++				printf("MTK_CS_N4K mismatch file=%s off=0x%llx limit=0x%llx exp0=%02x got0=%02x\n",
++				    mtk_cs_name ? mtk_cs_name : "(null)", (unsigned long long)offset,
++				    (unsigned long long)limit, expected[0], digest[0]);
++				if (mtk_cs_name) {
++					vnode_putname_printable(mtk_cs_name);
++				}
+ 				os_atomic_inc(&cs_validate_page_bad_hash, relaxed);
+ 				error = EBADEXEC;
+ 				goto out;
