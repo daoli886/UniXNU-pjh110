@@ -59,11 +59,15 @@ kernel_args = [
   # pstore can be read via adb (on-screen panic text was lost to SMP races).
   "smp=1",
   "armcpu-self-ipi=1",
-  # Test native GICv3 SGI 0 for self-IPIs (ArmCpu defaults armcpu-spi-ipi=1,
-  # which pends SPIs 1004+core). Run 34 pstore showed the thread_continue
-  # NULL-continuation panic on cpu0 during cpu_start(1/2) while secondary cores
-  # had taken zero IRQs; try the SGI path instead.
+  # SMP fix: mt6896-smp-8cpu-clusters.patch raises MAX_CPUS 4->8 and
+  # MAX_CPU_CLUSTERS 1->2 and makes the BCM2837 reset vector mask MPIDR with
+  # 0xFFFF (cores are in Aff1, Aff0=0), so secondary cores select their own
+  # cpu_data instead of the boot CPU's. Keep armcpu-spi-ipi=0 (native SGI 0)
+  # for now; armcpu-edge=1 calls ml_cpu_init_completed for the E/P clusters.
+  "smp=1",
+  "armcpu-self-ipi=1",
   "armcpu-spi-ipi=0",
+  "armcpu-edge=1",
   "diag=1",
   # Real first panic found in run 31 pstore: "rootvp not authenticated after
   # mounting @bsd_init.c:1089" (the earlier thread_continue assertion was only
