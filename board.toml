@@ -52,18 +52,14 @@ kernel_args = [
   "debug=0x14e",
   "-enable_kprintf_spam",
   "-no_slto_panic",
-  # SMP diagnostic build (2026-12-27): ArmCpu already defaults armcpu-spi-ipi=1
-  # and armcpu-self-ipi=1, so the earlier SPI-IPI experiment was a no-op.
-  # diag=1 enables per-core ArmCpu stats, dumped on panic by mt6896-smp-diag.patch
-  # together with detailed thread_continue fields; NativeUfs logs MtkUfsBlock steps.
+  # SMP diagnostic build: ArmCpu defaults armcpu-spi-ipi=1/armcpu-self-ipi=1.
+  # diag=1 enables per-core ArmCpu stats. mt6896-smp-diag.patch makes every
+  # first panic write its string + stats rows straight into pstore RAM, then
+  # try PSCI SYSTEM_RESET and TOPRGU SWRST so the phone warm-reboots and the
+  # pstore can be read via adb (on-screen panic text was lost to SMP races).
   "smp=1",
   "armcpu-self-ipi=1",
   "diag=1",
-  # With this arg, the first panic dumps its text + ArmCpu stats to the pstore
-  # ring (0x480AF000), waits ~2 s, then does PSCI SYSTEM_RESET for a warm reboot
-  # so the pstore can be read via adb on the next boot (console output was lost
-  # to SMP console races). The reset only happens on panic.
-  "mt6896-panic-reset=1",
 ]
 
 [payload.adt]

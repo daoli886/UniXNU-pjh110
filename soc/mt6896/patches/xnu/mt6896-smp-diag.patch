@@ -1,20 +1,20 @@
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
-@@ -1175,6 +1175,59 @@
+@@ -1175,6 +1175,76 @@
  
  	/* track depth of debugger/panic entry */
  	CPUDEBUGGERCOUNT++;
 +#if defined(__arm64__)
 +	{
 +		static int mt6896_pr_once;
-+		unsigned mt6896_pr = 0;
-+		if (PE_parse_boot_argn("mt6896-panic-reset", &mt6896_pr, sizeof(mt6896_pr)) && mt6896_pr == 1 &&
-+		    __atomic_exchange_n(&mt6896_pr_once, 1, __ATOMIC_ACQ_REL) == 0) {
++		if (__atomic_exchange_n(&mt6896_pr_once, 1, __ATOMIC_ACQ_REL) == 0) {
 +			extern void mt6896_pstore_putc(char);
 +			extern unsigned armcpu_stats_row(unsigned, char *, unsigned);
 +			static char mt6896_prbuf[192];
++			const char *mt6896_rs = "\n*** MT6896 PSTORE-PANIC-RESET entering\n";
++			while (*mt6896_rs != '\0') { mt6896_pstore_putc(*mt6896_rs++); }
 +			int n = snprintf(mt6896_prbuf, sizeof(mt6896_prbuf),
-+			    "\n*** MT6896 PSTORE-PANIC cpu=%d caller=0x%lx: ", cpu_number(), panic_caller);
++			    "*** MT6896 PSTORE-PANIC cpu=%d caller=0x%lx: ", cpu_number(), panic_caller);
 +			for (int i = 0; i < n && i < (int)sizeof(mt6896_prbuf); ++i) {
 +				mt6896_pstore_putc(mt6896_prbuf[i]);
 +			}
@@ -45,14 +45,31 @@
 +					mt6896_pstore_putc('\n');
 +				}
 +			}
-+			/* ~2 s delay, then PSCI SYSTEM_RESET (0x84000009, smc) for a warm reboot that keeps the pstore ring */
++			mt6896_rs = "--- reset try PSCI SYSTEM_RESET ---\n";
++			while (*mt6896_rs != '\0') { mt6896_pstore_putc(*mt6896_rs++); }
 +			{
-+				uint64_t hz = 0, start = 0, now = 0;
-+				__asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (hz));
-+				__asm__ volatile ("mrs %0, cntpct_el0" : "=r" (start));
-+				do { __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (now)); } while (hz != 0 && (now - start) < 2ULL * hz);
 +				register uint64_t x0 __asm__ ("x0") = 0x84000009ULL;
 +				__asm__ volatile ("smc #0" : "+r" (x0) :: "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++				n = snprintf(mt6896_prbuf, sizeof(mt6896_prbuf), "PSCI returned x0=0x%lx\n", (unsigned long)x0);
++				for (int i = 0; i < n && i < (int)sizeof(mt6896_prbuf); ++i) {
++					mt6896_pstore_putc(mt6896_prbuf[i]);
++				}
++			}
++			mt6896_rs = "--- reset try TOPRGU SWRST ---\n";
++			while (*mt6896_rs != '\0') { mt6896_pstore_putc(*mt6896_rs++); }
++			{
++				volatile uint32_t *wdt = (volatile uint32_t *)ml_io_map(0x1C007000ULL, 0x1000U);
++				if (wdt != NULL) {
++					wdt[0] = (wdt[0] & 0xDDFFFFB0U) | 0x2200004DU;
++					__asm__ volatile ("dsb sy" ::: "memory");
++					wdt[5] = 0x1971U; /* WDT_SWRST */
++					__asm__ volatile ("dsb sy" ::: "memory");
++				}
++			}
++			mt6896_rs = "--- reset attempts done, spinning ---\n";
++			while (*mt6896_rs != '\0') { mt6896_pstore_putc(*mt6896_rs++); }
++			for (;;) {
++				__asm__ volatile ("wfe");
 +			}
 +		}
 +	}
@@ -60,7 +77,7 @@
  
  #if defined(__arm64__)
  	{
-@@ -1206,6 +1259,18 @@
+@@ -1206,6 +1276,18 @@
  				}
  			}
  			mt6896_panic_putc('\n');
@@ -96,3 +113,22 @@
  
  #if KPERF
  	kperf_on_cpu(self, continuation, NULL);
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -760,8 +760,14 @@
+ 	if (z == NULL) {
+ 		return;
+ 	}
+-	if (__atomic_exchange_n(&mt6896_pstore_busy, 1U, __ATOMIC_ACQUIRE) != 0U) {
+-		return;
++	{
++		unsigned mt6896_wait = 0;
++		while (__atomic_exchange_n(&mt6896_pstore_busy, 1U, __ATOMIC_ACQUIRE) != 0U) {
++			if (++mt6896_wait > 5000000U) {
++				return;
++			}
++			__asm__ volatile ("yield" ::: "memory");
++		}
+ 	}
+ 
+ 	volatile uint32_t *sig   = (volatile uint32_t *)(volatile void *)(z + 0);
