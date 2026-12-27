@@ -1,0 +1,68 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index d9b30eb..1adf2ef 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8170,6 +8170,50 @@ static const char * init_programs[] = {
+  * 3		2		NA		/usr/appleinternal/sbin/launchd.development
+  * 4		3		1		/sbin/launchd
+  */
++extern int mtk_systemos_device_path(char *out, size_t size);
++
++static int
++mtk_systemos_mount(proc_t p, user_addr_t scratch)
++{
++	static const char volume_uuid[] = "8846FE78-2910-4297-AF97-D59BB6F8FC16";
++	char device_path[64] = {0};
++	user64_addr_t spec = scratch + 0x160;
++	uint8_t mount_data[0x150] = {0};
++	uint64_t mount_flags = MNT_RDONLY | MNT_UNION;
++	uint16_t mount_mode = 1;
++	uint32_t anonymous_owner = 99;
++	struct mount_args request = {
++		.type = scratch + 0x100,
++		.path = scratch + 0x120,
++		.flags = MNT_RDONLY | MNT_UNION,
++		.data = scratch + 0x200,
++	};
++	int error = 0;
++	int32_t result = 0;
++
++	if (mtk_systemos_device_path(device_path, sizeof(device_path)) != 0) {
++		printf("mtk_systemos_mount: SystemOS volume %s not found\n", volume_uuid);
++		return ENOENT;
++	}
++	/* Same APFS user-mount shape as offline-owner-systemos-mount.patch. */
++	memcpy(mount_data, &spec, sizeof(spec));
++	memcpy(mount_data + 8, &mount_flags, sizeof(mount_flags));
++	memcpy(mount_data + 16, &mount_mode, sizeof(mount_mode));
++	memcpy(mount_data + 0x144, &anonymous_owner, sizeof(anonymous_owner));
++	memcpy(mount_data + 0x148, &anonymous_owner, sizeof(anonymous_owner));
++	if ((error = copyout("apfs", request.type, 5)) != 0 ||
++	    (error = copyout("/", request.path, 2)) != 0 ||
++	    (error = copyout(device_path, spec, strlen(device_path) + 1)) != 0 ||
++	    (error = copyout(mount_data, request.data, sizeof(mount_data))) != 0) {
++		printf("mtk_systemos_mount: copyout failed: %d\n", error);
++		return error;
++	}
++	error = mount(p, &request, &result);
++	printf("mtk_systemos_mount: %s at / (read-only union) -> error=%d result=%d\n",
++	    device_path, error, result);
++	return error;
++}
++
+ void
+ load_init_program(proc_t p)
+ {
+@@ -8189,6 +8233,12 @@ load_init_program(proc_t p)
+ 	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
+ 	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
+ #endif
++	{
++		int systemos_error = mtk_systemos_mount(p, (user_addr_t)scratch_addr);
++		if (systemos_error != 0) {
++			printf("load_init_program: SystemOS mount failed: %d\n", systemos_error);
++		}
++	}
+ #if CONFIG_MEMORYSTATUS
+ 	(void) memorystatus_init_at_boot_snapshot();
+ #endif /* CONFIG_MEMORYSTATUS */

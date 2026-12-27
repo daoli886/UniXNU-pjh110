@@ -9,6 +9,7 @@
 // IOBlockStorageDriver + IOGUIDPartitionScheme discover all GPT partitions.
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOBSD.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -21,6 +22,7 @@
 #include <kern/task.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSString.h>
+#include <libkern/libkern.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -32,6 +34,19 @@ constexpr uint8_t  kMtkUfsMainLun  = 2U; // PJH110 main GPT disk is LUN 2 (HPB)
 constexpr uint32_t kBlockBytes     = 4096U;
 constexpr uint32_t kMaxXferBytes   = 256U * 1024U; // 1 PRDT entry (64 x 4 KiB)
 constexpr uint32_t kDescBufBytes   = 16384U;
+
+// SystemOS window placed in the unused tail of the 40 GiB iOS-OS GPT partition
+// (LBA 51990528..62476279 on LUN 2). The root APFS container occupies the first
+// 6,077,546,496 bytes (1,483,776 x 4 KiB blocks); the SystemOS APFS image is
+// wrapped in its own 4096-byte-sector GPT at window block 0..806663:
+//   0..255       MBR + primary GPT (1 MiB)
+//   256..806655  Apple_APFS "SystemOS" partition (3,303,014,400 B)
+//   806656..806663 backup GPT entries/header
+constexpr uint64_t kIosOsPartStartLba    = 51990528ULL;
+constexpr uint64_t kRootApfsBlocks       = 1483776ULL;
+constexpr uint64_t kSystemOsWindowStart  = kIosOsPartStartLba + kRootApfsBlocks; // 53474304
+constexpr uint64_t kSystemOsWindowBlocks = 806664ULL;
+constexpr const char *kSystemOsVolumeUuid = "8846FE78-2910-4297-AF97-D59BB6F8FC16";
 
 // UFSHCI MMIO offsets
 constexpr uint32_t kRegCap       = 0x00U;
@@ -128,12 +143,13 @@ class MtkUfsBlock : public IOBlockStorageDevice {
 	OSDeclareDefaultStructors(MtkUfsBlock)
 
 	NativeUfs *fController = nullptr;
+	uint64_t   fBlockOffset = 0;
 	uint64_t   fBlockCount = 0;
 	uint32_t   fBlockSize  = kBlockBytes;
 	bool       fOnline     = false;
 
 public:
-	bool configure(NativeUfs *controller, uint64_t blockCount, uint32_t blockSize);
+	bool configure(NativeUfs *controller, uint64_t blockOffset, uint64_t blockCount, uint32_t blockSize);
 	bool start(IOService *provider) override;
 	void stop(IOService *provider) override;
 
@@ -179,7 +195,8 @@ class NativeUfs : public IOService {
 	uint64_t                  fDataPa      = 0;
 	IOLock                   *fGate        = nullptr;
 #if defined(MTK_UFS_PUBLISH_BLOCK) && MTK_UFS_PUBLISH_BLOCK
-	MtkUfsBlock              *fBlockDev    = nullptr;
+	MtkUfsBlock              *fBlockDev      = nullptr;
+	MtkUfsBlock              *fSystemOsBlock = nullptr;
 #endif
 	uint64_t                  fTotalBlocks = 0;
 	uint32_t                  fBlockSize   = kBlockBytes;
@@ -211,9 +228,10 @@ public:
 OSDefineMetaClassAndStructors(NativeUfs, IOService)
 
 #if defined(MTK_UFS_PUBLISH_BLOCK) && MTK_UFS_PUBLISH_BLOCK
-bool MtkUfsBlock::configure(NativeUfs *controller, uint64_t blockCount, uint32_t blockSize)
+bool MtkUfsBlock::configure(NativeUfs *controller, uint64_t blockOffset, uint64_t blockCount, uint32_t blockSize)
 {
 	fController = controller;
+	fBlockOffset = blockOffset;
 	fBlockCount = blockCount;
 	fBlockSize  = blockSize;
 	fOnline     = (controller != nullptr && blockCount > 0 && blockSize == kBlockBytes);
@@ -265,7 +283,7 @@ IOReturn MtkUfsBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block,
 	}
 
 	uint64_t actual = 0;
-	IOReturn status = fController->readBlocks(block, nblks, buffer, &actual);
+	IOReturn status = fController->readBlocks(block + fBlockOffset, nblks, buffer, &actual);
 	completion->action(completion->target, completion->parameter, status, actual);
 	return kIOReturnSuccess;
 }
@@ -699,7 +717,7 @@ bool NativeUfs::start(IOService *provider)
 	}
 	IOLog("MtkUfs: MtkUfsBlock allocated\n");
 	if (!fBlockDev->init(static_cast<OSDictionary *>(nullptr)) ||
-	    !fBlockDev->configure(this, fTotalBlocks, fBlockSize)) {
+	    !fBlockDev->configure(this, 0, fTotalBlocks, fBlockSize)) {
 		IOLog("MtkUfs: MtkUfsBlock init/configure failed\n");
 		fBlockDev->release();
 		fBlockDev = nullptr;
@@ -724,6 +742,30 @@ bool NativeUfs::start(IOService *provider)
 	native_ufs_root_step = 3;
 	IOLog("MtkUfs: published IOBlockStorageDevice (%llu x %u B, read-only)\n",
 	      static_cast<unsigned long long>(fTotalBlocks), fBlockSize);
+
+	/* Publish the SystemOS cryptex window from the unused iOS-OS partition tail. */
+	fSystemOsBlock = OSTypeAlloc(MtkUfsBlock);
+	if (!fSystemOsBlock) {
+		IOLog("MtkUfs: SystemOS block allocation failed\n");
+	} else if (!fSystemOsBlock->init(static_cast<OSDictionary *>(nullptr)) ||
+	           !fSystemOsBlock->configure(this, kSystemOsWindowStart, kSystemOsWindowBlocks, fBlockSize)) {
+		IOLog("MtkUfs: SystemOS block init/configure failed\n");
+		fSystemOsBlock->release();
+		fSystemOsBlock = nullptr;
+	} else if (!fSystemOsBlock->attach(this)) {
+		IOLog("MtkUfs: SystemOS block attach failed\n");
+		fSystemOsBlock->release();
+		fSystemOsBlock = nullptr;
+	} else if (!fSystemOsBlock->start(this)) {
+		IOLog("MtkUfs: SystemOS block start failed\n");
+		fSystemOsBlock->detach(this);
+		fSystemOsBlock->release();
+		fSystemOsBlock = nullptr;
+	} else {
+		IOLog("MtkUfs: published SystemOS window LUN block %llu (%llu x %u B, read-only)\n",
+		      static_cast<unsigned long long>(kSystemOsWindowStart),
+		      static_cast<unsigned long long>(kSystemOsWindowBlocks), fBlockSize);
+	}
 #else
 	native_ufs_root_step = 3;
 	IOLog("MtkUfs: hardware probe & GPT verification complete (%llu x %u B)\n",
@@ -742,6 +784,12 @@ void NativeUfs::stop(IOService *provider)
 		fBlockDev->release();
 		fBlockDev = nullptr;
 	}
+	if (fSystemOsBlock) {
+		fSystemOsBlock->stop(this);
+		fSystemOsBlock->detach(this);
+		fSystemOsBlock->release();
+		fSystemOsBlock = nullptr;
+	}
 #endif
 	IOService::stop(provider);
 }
@@ -754,4 +802,42 @@ void NativeUfs::free()
 	if (fMmioDesc) { fMmioDesc->release(); fMmioDesc = nullptr; }
 	if (fGate) { IOLockFree(fGate); fGate = nullptr; }
 	IOService::free();
+}
+
+extern "C" int mtk_systemos_device_path(char *out, size_t size)
+{
+	if (out == nullptr || size < 8) {
+		return -1;
+	}
+
+	OSDictionary *matching = IOService::serviceMatching("IOMedia");
+	OSDictionary *properties = OSDictionary::withCapacity(1);
+	OSString *wanted = OSString::withCString(kSystemOsVolumeUuid);
+	bool ready = matching != nullptr && properties != nullptr && wanted != nullptr &&
+	             properties->setObject("UUID", wanted) &&
+	             matching->setObject("IOPropertyMatch", properties);
+	int rc = -1;
+	if (ready) {
+		IOLog("MtkUfs: waiting for SystemOS volume %s\n", kSystemOsVolumeUuid);
+		IOService *service = IOService::waitForMatchingService(matching, 15ULL * kSecondScale);
+		if (service != nullptr) {
+			OSString *bsd = OSDynamicCast(OSString, service->getProperty(kIOBSDNameKey));
+			if (bsd != nullptr && bsd->getCStringNoCopy() != nullptr && bsd->getLength() > 0) {
+				snprintf(out, size, "/dev/%s", bsd->getCStringNoCopy());
+				IOLog("MtkUfs: SystemOS volume ready at %s\n", out);
+				rc = 0;
+			} else {
+				IOLog("MtkUfs: SystemOS volume has no BSD name\n");
+			}
+			service->release();
+		} else {
+			IOLog("MtkUfs: SystemOS volume did not appear within 15s\n");
+		}
+	} else {
+		IOLog("MtkUfs: SystemOS volume matching setup failed\n");
+	}
+	if (wanted != nullptr) { wanted->release(); }
+	if (properties != nullptr) { properties->release(); }
+	if (matching != nullptr) { matching->release(); }
+	return rc;
 }
