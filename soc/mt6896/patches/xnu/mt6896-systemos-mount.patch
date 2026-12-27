@@ -1,12 +1,14 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index d9b30eb..1adf2ef 100644
+index d9b30eb..489e2e8 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8170,6 +8170,50 @@ static const char * init_programs[] = {
+@@ -8170,6 +8170,60 @@ static const char * init_programs[] = {
   * 3		2		NA		/usr/appleinternal/sbin/launchd.development
   * 4		3		1		/sbin/launchd
   */
 +extern int mtk_systemos_device_path(char *out, size_t size);
++extern uint64_t dyld_flags;
++extern void commpage_update_dyld_flags(uint64_t);
 +
 +static int
 +mtk_systemos_mount(proc_t p, user_addr_t scratch)
@@ -47,13 +49,21 @@ index d9b30eb..1adf2ef 100644
 +	error = mount(p, &request, &result);
 +	printf("mtk_systemos_mount: %s at / (read-only union) -> error=%d result=%d\n",
 +	    device_path, error, result);
++	if (error == 0) {
++		/* Bit 3 tells the original dyld to skip libignition's preboot mount
++		 * (this device has no Preboot APFS volume with role 0x10; SystemOS is
++		 * already mounted read-only as the union upper layer). */
++		dyld_flags |= UINT64_C(8);
++		commpage_update_dyld_flags(dyld_flags);
++		printf("mtk_systemos_mount: dyld_flags=0x%llx (skip ignition)\n", dyld_flags);
++	}
 +	return error;
 +}
 +
  void
  load_init_program(proc_t p)
  {
-@@ -8189,6 +8233,12 @@ load_init_program(proc_t p)
+@@ -8189,6 +8243,12 @@ load_init_program(proc_t p)
  	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
  	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
  #endif
