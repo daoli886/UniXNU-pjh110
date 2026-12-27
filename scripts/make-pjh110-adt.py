@@ -57,7 +57,7 @@ def empty_nvram_proxy():
 
 def build_pjh110_adt(
     boot_args: str,
-    owned_memory_size: int = 0x40000000,
+    owned_memory_size: int = 0x100000000,
     dram_base: int = 0x40000000,
     dram_size: int = 0x300000000,
     with_ramdisk: bool = False,
@@ -224,7 +224,7 @@ def main():
         "--boot-args",
         default="-v serial=3 debug=0x8 keepsyms=1 -noprogress cpus=8 yukino-irq-test=1 yukino-no-rtc=1 yukino-text-console=1 yukino-usb=1 yukino-panic-halt=1 maxmem=3072",
     )
-    ap.add_argument("--owned-memory-size", type=lambda s: int(s, 0), default=0x40000000)
+    ap.add_argument("--owned-memory-size", type=lambda s: int(s, 0), default=0x100000000)
     ap.add_argument("--ramdisk", action="store_true")
     ap.add_argument("--trust-cache", action="store_true")
     args = ap.parse_args()

@@ -60,13 +60,13 @@ id = "memory"
 status = "implemented"
 components = []
 paths = ["dts/pjh110.dts"]
-inputs = ["12 GiB LPDDR5 starting at 0x40000000 (0x300000000 bytes), framebuffer reserved at 0xFE1A0000, 1 GiB owned XNU window allocated at 0x100000000 (32 MiB aligned)."]
-configuration = ["dts/pjh110.dts declares 12 GiB memory@40000000; board.toml requests owned_memory_size = '0x40000000' and 4 KiB CPU pages."]
-procedure = ["Verify DarwinBoot allocates the 1 GiB window cleanly from UEFI conventional memory above 4 GiB and XNU maps it without overlapping reserved regions."]
-findings = ["UEFI memory map exposes 9 GiB contiguous conventional memory starting at 0xFFFFF000, allowing clean 32 MiB-aligned allocation at 0x100000000."]
-completion = ["All firmware handoff regions are accounted for and XNU virtual/physical memory initialization completes cleanly."]
-limits = ["MT6896 IOMMU/SMMU reservations for peripheral DMA are not yet described in dts/pjh110.dts."]
-next_action = ["Verify upstream 4 KiB XNU memory initialization on PJH110 and document reserved-memory nodes."]
+inputs = ["12 GiB LPDDR5 starting at 0x40000000 (0x300000000 bytes), framebuffer reserved at 0xFE1A0000, 4 GiB owned XNU window allocated at 0x100000000 (32 MiB aligned)."]
+configuration = ["dts/pjh110.dts declares 12 GiB memory@40000000; board.toml requests owned_memory_size = '0x100000000' (4 GiB, matching iPad7,1) and 4 KiB CPU pages."]
+procedure = ["Verify DarwinBoot allocates the 4 GiB window cleanly from UEFI conventional memory above 4 GiB and XNU maps it without overlapping reserved regions."]
+findings = ["UEFI memory map exposes 9 GiB contiguous conventional memory starting at 0xFFFFF000, allowing clean 32 MiB-aligned allocation at 0x100000000.", "The earlier 1 GiB owned window left only 240,891 free 4 KiB pages; native4k hashing of ~1.46 GiB of dyld cache filled it at dyld_shared_cache_arm64.29 and produced run 45 vm_kern.c:1456, run 45b short-external-upl and bootfix 120 s stall. Raising owned_memory_size to 4 GiB matches the 4 GiB iPad7,1 target and avoids the 1 GiB pressure."]
+completion = ["All firmware handoff regions are accounted for and XNU virtual/physical memory initialization completes cleanly with the 4 GiB window."]
+limits = ["MT6896 IOMMU/SMMU reservations for peripheral DMA are not yet described in dts/pjh110.dts; the static UEFI map still treats the high 9 GiB run as conventional."]
+next_action = ["Build run 46 with owned_memory_size 0x100000000, verify vm_page_bootstrap reports ~1.0M free pages, and check whether all dyld cache native4k hashing completes past .29 into launchd/SpringBoard."]
 evidence = [
   { kind = "source", reference = "dts/pjh110.dts", result = "PJH110 board DTS declaring 12 GiB LPDDR5 memory node." },
 ]

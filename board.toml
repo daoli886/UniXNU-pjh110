@@ -74,7 +74,12 @@ kernel_args = [
 
 [payload.adt]
 chip_id = "0x8011"
-owned_memory_size = "0x40000000"
+# 4 GiB XNU window (matching iPad7,1's 4 GiB): the old 1 GiB window filled
+# during native4k dyld-cache hashing around dyld_shared_cache_arm64.29 and
+# caused vm_kern/IOMemoryDescriptor panics or a stall. The window is allocated
+# from the 9 GiB conventional run above 4 GiB; framebuffer at 0xFE1A0000 stays
+# below it.
+owned_memory_size = "0x100000000"
 root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
 unique_chip_id = "00000001"
 
