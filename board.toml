@@ -64,6 +64,11 @@ unique_chip_id = "00000001"
 
 [adt.defaults.u32]
 "kern.maxvnodes" = 32768
+# MT6896 has no Apple PMGR/SEP: report a virtual platform through /defaults so the
+# unchanged iPad7,1 AMFI (amfi-only-platform-code = 1) reads kern.hv_vmm_present = 1,
+# skips waiting for an ApplePMGRNub and no longer panics with "AMFI: No PMGR?"
+# (AppleMobileFileIntegrity ConfigurationSettings.cpp:235).
+"vmm-present" = 1
 
 [bootimg.image]
 header_version = 2
