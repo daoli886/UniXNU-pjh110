@@ -60,6 +60,12 @@ kernel_args = [
   "smp=1",
   "armcpu-self-ipi=1",
   "diag=1",
+  # Real first panic found in run 31 pstore: "rootvp not authenticated after
+  # mounting @bsd_init.c:1089" (the earlier thread_continue assertion was only
+  # a nested panic during panic handling). rd=md0-ufs makes bsd_rooted_ramdisk()
+  # skip the sealed-root gate while IOFindBSDRoot still matches by volume UUID
+  # (upstream piano/fuxi boards use the same trick).
+  "rd=md0-ufs",
 ]
 
 [payload.adt]
