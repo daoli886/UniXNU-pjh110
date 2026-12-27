@@ -52,10 +52,12 @@ kernel_args = [
   "debug=0x14e",
   "-enable_kprintf_spam",
   "-no_slto_panic",
-  # Diagnostic A/B (2026-12-27): keep secondary cores offline to test whether the
-  # thread_continue continuation!=NULL panic is caused by SMP scheduling/IPI.
-  # This is ArmCpu's own smp=0 switch, not the forbidden cpus=1 boot-arg.
-  "smp=0",
+  # A/B result 2026-12-27: smp=0 removed the thread_continue continuation!=NULL
+  # panic on device, so it is a multi-core SMP race. Next experiment: keep all
+  # cores online and route IPIs through software-pended SPIs (armcpu-spi-ipi=1)
+  # instead of SGI 0, which several upstream GIC boards also required.
+  "smp=1",
+  "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
 ]
 
