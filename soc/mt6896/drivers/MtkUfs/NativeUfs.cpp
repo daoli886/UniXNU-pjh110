@@ -691,14 +691,28 @@ bool NativeUfs::start(IOService *provider)
 	fReady = true;
 
 #if defined(MTK_UFS_PUBLISH_BLOCK) && MTK_UFS_PUBLISH_BLOCK
+	IOLog("MtkUfs: probeLun2 done, creating block device\n");
 	fBlockDev = OSTypeAlloc(MtkUfsBlock);
-	if (!fBlockDev || !fBlockDev->init(static_cast<OSDictionary *>(nullptr)) ||
-	    !fBlockDev->configure(this, fTotalBlocks, fBlockSize) ||
-	    !fBlockDev->attach(this)) {
-		IOLog("MtkUfs: failed to attach MtkUfsBlock\n");
-		if (fBlockDev) { fBlockDev->release(); fBlockDev = nullptr; }
+	if (!fBlockDev) {
+		IOLog("MtkUfs: OSTypeAlloc(MtkUfsBlock) failed\n");
 		return false;
 	}
+	IOLog("MtkUfs: MtkUfsBlock allocated\n");
+	if (!fBlockDev->init(static_cast<OSDictionary *>(nullptr)) ||
+	    !fBlockDev->configure(this, fTotalBlocks, fBlockSize)) {
+		IOLog("MtkUfs: MtkUfsBlock init/configure failed\n");
+		fBlockDev->release();
+		fBlockDev = nullptr;
+		return false;
+	}
+	IOLog("MtkUfs: MtkUfsBlock init/configure done\n");
+	if (!fBlockDev->attach(this)) {
+		IOLog("MtkUfs: MtkUfsBlock attach failed\n");
+		fBlockDev->release();
+		fBlockDev = nullptr;
+		return false;
+	}
+	IOLog("MtkUfs: MtkUfsBlock attached\n");
 	if (!fBlockDev->start(this)) {
 		IOLog("MtkUfs: MtkUfsBlock::start failed\n");
 		fBlockDev->detach(this);

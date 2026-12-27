@@ -52,13 +52,13 @@ kernel_args = [
   "debug=0x14e",
   "-enable_kprintf_spam",
   "-no_slto_panic",
-  # A/B result 2026-12-27: smp=0 removed the thread_continue continuation!=NULL
-  # panic on device, so it is a multi-core SMP race. Next experiment: keep all
-  # cores online and route IPIs through software-pended SPIs (armcpu-spi-ipi=1)
-  # instead of SGI 0, which several upstream GIC boards also required.
+  # SMP diagnostic build (2026-12-27): ArmCpu already defaults armcpu-spi-ipi=1
+  # and armcpu-self-ipi=1, so the earlier SPI-IPI experiment was a no-op.
+  # diag=1 enables per-core ArmCpu stats, dumped on panic by mt6896-smp-diag.patch
+  # together with detailed thread_continue fields; NativeUfs logs MtkUfsBlock steps.
   "smp=1",
-  "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
+  "diag=1",
 ]
 
 [payload.adt]

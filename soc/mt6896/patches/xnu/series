@@ -1,6 +1,7 @@
 # MT6896 SoC XNU patches
 mt6896-armcpu-weak-hooks.patch
 mt6896-console-dsi-pstore.patch
+mt6896-smp-diag.patch
 mt6896-panic-log-dt.patch
 mt6896-wdt-disable.patch
 # Disabled: polled EP0 USB timed out after enumeration on multi-core root-wait;

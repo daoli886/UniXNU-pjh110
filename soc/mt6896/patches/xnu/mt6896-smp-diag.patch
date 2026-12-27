@@ -1,0 +1,38 @@
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1206,6 +1206,18 @@
+ 				}
+ 			}
+ 			mt6896_panic_putc('\n');
++			{
++				extern unsigned armcpu_stats_row(unsigned, char *, unsigned);
++				char mt6896_srow[320];
++				for (unsigned mt6896_si = 0; mt6896_si < 24; mt6896_si++) {
++					mt6896_srow[0] = '\0';
++					if (armcpu_stats_row(mt6896_si, mt6896_srow, sizeof(mt6896_srow)) == 0) { break; }
++					for (const char *mt6896_sp = mt6896_srow; *mt6896_sp != '\0'; ++mt6896_sp) {
++						mt6896_panic_putc(*mt6896_sp);
++					}
++					mt6896_panic_putc('\n');
++				}
++			}
+ 			mt6896_panic_flush();
+ 			__atomic_store_n(&mt6896_panic_print_lock, 0, __ATOMIC_RELEASE);
+ 		}
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -4011,7 +4011,13 @@
+ 	continuation = self->continuation;
+ 	parameter = self->parameter;
+ 
+-	assert(continuation != NULL);
++	if (__improbable(continuation == NULL)) {
++		panic("thread_continue: NULL continuation cpu=%d self=0x%lx arg_thread=0x%lx state=0x%x wait_result=%d last_proc=0x%lx chosen_proc=0x%lx kstackptr=0x%lx parameter=0x%lx",
++		    cpu_number(), (unsigned long)self, (unsigned long)thread,
++		    (unsigned)self->state, self->wait_result,
++		    (unsigned long)self->last_processor, (unsigned long)self->chosen_processor,
++		    (unsigned long)self->machine.kstackptr, (unsigned long)self->parameter);
++	}
+ 
+ #if KPERF
+ 	kperf_on_cpu(self, continuation, NULL);
