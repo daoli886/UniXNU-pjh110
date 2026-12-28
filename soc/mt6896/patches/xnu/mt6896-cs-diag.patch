@@ -58,7 +58,7 @@ index 76c97a9..3a9b0c1 100644
  				error = EBADEXEC;
  				goto out;
  			}
-@@ -5854,6 +5883,13 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+@@ -5854,6 +5883,20 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
  			md->cs_update(&ctx, data, length);
  			md->cs_final(digest, &ctx);
  			if (bcmp(expected, digest, md->cs_size)) {
@@ -69,10 +69,17 @@ index 76c97a9..3a9b0c1 100644
 +				if (mtk_cs_name) {
 +					vnode_putname_printable(mtk_cs_name);
 +				}
++				{
++					printf("MTK_CS_N4K data16k=");
++					for (size_t mtk_i = 0; mtk_i < length; mtk_i++) {
++						printf("%02x", (unsigned int)data[mtk_i]);
++					}
++					printf("\n");
++				}
  				os_atomic_inc(&cs_validate_page_bad_hash, relaxed);
  				error = EBADEXEC;
  				goto out;
-@@ -5870,6 +5906,14 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+@@ -5870,6 +5913,14 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
  		}
  		os_atomic_add(&cs_native4k_hash_ticks, mach_absolute_time() - hash_start, relaxed);
  	}
