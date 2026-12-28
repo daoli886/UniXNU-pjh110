@@ -15,11 +15,11 @@ index d9b30eb..268ccf0 100644
 +static void
 +mtk_autoreset_thread(void *param, wait_result_t wr)
 +{
-+	static const char msg[] = "\n*** MT6896 AUTORESET: kernel alive 120s after launchd start\n";
++	static const char msg[] = "\n*** MT6896 AUTORESET: kernel alive 300s after launchd start\n";
 +	const char *p;
 +	(void)param;
 +	(void)wr;
-+	IOSleep(120000);
++	IOSleep(300000);
 +	for (p = msg; *p != '\0'; ++p) {
 +		mt6896_pstore_putc(*p);
 +	}
@@ -100,7 +100,7 @@ index d9b30eb..268ccf0 100644
 +				if (kernel_thread_start(mtk_autoreset_thread, NULL, &mtk_thread) == KERN_SUCCESS) {
 +					mtk_autoreset_armed = 1;
 +					thread_deallocate(mtk_thread);
-+					printf("mtk_systemos_mount: 120s kernel autoreset heartbeat armed\n");
++					printf("mtk_systemos_mount: 300s kernel autoreset heartbeat armed\n");
 +				} else {
 +					printf("mtk_systemos_mount: autoreset heartbeat start failed\n");
 +				}

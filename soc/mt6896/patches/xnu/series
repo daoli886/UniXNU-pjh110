@@ -10,7 +10,11 @@ mt6896-systemos-mount.patch
 mt6896-pid1-syscall-diag.patch
 mt6896-cs-diag.patch
 mt6896-vm-cs-diag.patch
-mt6896-native4k-io-diag.patch
+# Disabled after run 48 pinned the .19/.29 stall to synchronous completion in
+# MtkUfsBlock::doAsyncReadWrite: restore the upstream 1 MiB native4k chunk and
+# drop per-chunk N4K io/ret console logging.  MTK_CS_N4K start/done stays in
+# mt6896-cs-diag.patch.  Preemption-safe DMA cache maintenance is in NativeUfs.cpp.
+# mt6896-native4k-io-diag.patch
 # Disabled: polled EP0 USB timed out after enumeration on multi-core root-wait;
 # keep kernel idle clean and use DSI console + Skyward pstore instead.
 # mt6896-usb-ep0-log.patch

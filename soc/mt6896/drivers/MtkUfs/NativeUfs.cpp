@@ -19,6 +19,7 @@
 #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
 #endif
 #include <kern/clock.h>
+#include <kern/cpu_data.h>
 #include <kern/task.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSDictionary.h>
@@ -483,6 +484,13 @@ IOReturn NativeUfs::execScsiLocked(uint8_t lun, const uint8_t *cdb, uint32_t cdb
 		return kIOReturnBadArgument;
 	}
 
+	/* The DMA buffers are cacheable and the controller does not snoop the
+	 * CPU caches.  Keep descriptor construction, cache maintenance, the
+	 * transfer and the following data copy on one CPU; otherwise lines
+	 * dirtied on one core can miss another core's clean/invalidate and the
+	 * device reads stale descriptors or the CPU reads stale data. */
+	disable_preemption();
+
 	uint8_t  *ucd  = fDescVa + kUcdOff;
 	uint32_t *trd  = reinterpret_cast<uint32_t *>(fDescVa + kUtrlOff);
 	uint8_t  *resp = ucd + kUcdRespOff;
@@ -541,11 +549,13 @@ IOReturn NativeUfs::execScsiLocked(uint8_t lun, const uint8_t *cdb, uint32_t cdb
 		if ((isVal & 0x70884U) != 0U) {
 			IOLog("MtkUfs: SCSI op=0x%02x fatal IS=0x%08x HCS=0x%08x\n",
 			      cdb[0], isVal, read32(kRegHcs));
+			enable_preemption();
 			return kIOReturnIOError;
 		}
 		if (mach_absolute_time() >= deadline) {
 			IOLog("MtkUfs: SCSI op=0x%02x timeout (IS=0x%08x HCS=0x%08x)\n",
 			      cdb[0], isVal, read32(kRegHcs));
+			enable_preemption();
 			return kIOReturnTimeout;
 		}
 		if (spins < 128U) {
@@ -570,8 +580,10 @@ IOReturn NativeUfs::execScsiLocked(uint8_t lun, const uint8_t *cdb, uint32_t cdb
 	if (ocs != 0U || upiuResp != 0U || scsiStatus != 0U) {
 		IOLog("MtkUfs: SCSI op=0x%02x err ocs=0x%02x resp=0x%02x scsi=0x%02x IS=0x%08x\n",
 		      cdb[0], ocs, upiuResp, scsiStatus, read32(kRegIs));
+		enable_preemption();
 		return kIOReturnIOError;
 	}
+	enable_preemption();
 	return kIOReturnSuccess;
 }
 
@@ -718,6 +730,9 @@ IOReturn NativeUfs::readBlocks(uint64_t lba, uint64_t count, IOMemoryDescriptor 
 	IOReturn status    = kIOReturnSuccess;
 
 	IOLockLock(fGate);
+	/* Keep DMA cache maintenance and the CPU copy of fDataVa on the same
+	 * CPU, so no core can retain a stale clean line of the data buffer. */
+	disable_preemption();
 	while (remain > 0ULL) {
 		uint32_t maxBlks = kMaxXferBytes / fBlockSize; // 64 blocks = 256 KiB
 		uint32_t chunk   = (remain > maxBlks) ? maxBlks : static_cast<uint32_t>(remain);
@@ -745,6 +760,7 @@ IOReturn NativeUfs::readBlocks(uint64_t lba, uint64_t count, IOMemoryDescriptor 
 		curLba    += chunk;
 		remain    -= chunk;
 	}
+	enable_preemption();
 	IOLockUnlock(fGate);
 
 	if (actualBytes) { *actualBytes = doneBytes; }
@@ -776,7 +792,9 @@ bool NativeUfs::start(IOService *provider)
 	}
 
 	IOLockLock(fGate);
+	disable_preemption();
 	bool probed = probeLun2();
+	enable_preemption();
 	IOLockUnlock(fGate);
 	if (!probed) {
 		return false;
