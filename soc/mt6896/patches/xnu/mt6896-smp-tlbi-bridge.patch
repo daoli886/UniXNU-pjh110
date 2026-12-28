@@ -290,7 +290,18 @@
  processor_t
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
-@@ -766,6 +766,10 @@
+@@ -471,6 +471,10 @@
+ 	timer_call_init();
+ 
+ 	cpu_init();
++	{
++		extern void mt6896_tlbi_bridge_cpu_online(int cpu);
++		mt6896_tlbi_bridge_cpu_online(master_cpu);
++	}
+ 
+ 	processor_bootstrap();
+ 
+@@ -766,6 +770,10 @@
  	if (should_kprintf) {
  		kprintf("arm_cpu_init(): cpu %d online\n", cpu_data_ptr->cpu_number);
  	}
