@@ -2,7 +2,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index d9b30eb..268ccf0 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8170,6 +8170,249 @@ static const char * init_programs[] = {
+@@ -8170,6 +8170,276 @@ static const char * init_programs[] = {
   * 3		2		NA		/usr/appleinternal/sbin/launchd.development
   * 4		3		1		/sbin/launchd
   */
@@ -31,6 +31,11 @@ index d9b30eb..268ccf0 100644
 +extern volatile uint32_t mt6896_cpufreq_est_mhz[4];
 +extern volatile uint32_t mt6896_cpufreq_req_khz[3];
 +extern void pjh110_input_pstore_summary(char *buf, size_t cap);
++extern void pjh110_usb_pstore_summary(char *buf, size_t cap);
++
++volatile uint32_t mtk_autoreset_cancel = 0;
++volatile uint32_t mtk_autoreset_remaining = 0;
++volatile uint32_t mtk_autoreset_elapsed = 0;
 +
 +static void
 +mtk_pstore_puts(const char *s)
@@ -127,6 +132,9 @@ index d9b30eb..268ccf0 100644
 +	tbuf[0] = '\0';
 +	pjh110_input_pstore_summary(tbuf, sizeof(tbuf));
 +	mtk_pstore_puts(tbuf);
++	tbuf[0] = '\0';
++	pjh110_usb_pstore_summary(tbuf, sizeof(tbuf));
++	mtk_pstore_puts(tbuf);
 +}
 +
 +static void
@@ -138,13 +146,32 @@ index d9b30eb..268ccf0 100644
 +	(void)wr;
 +	PE_parse_boot_argn("mtk-autoreset", &reset_sec, sizeof(reset_sec));
 +	if (reset_sec == 0U) {
-+		return;
++		__atomic_store_n(&mtk_autoreset_cancel, 1U, __ATOMIC_RELEASE);
++		__atomic_store_n(&mtk_autoreset_remaining, 0U, __ATOMIC_RELEASE);
++		for (;;) {
++			IOSleep(60000U);
++			elapsed += 60U;
++			__atomic_store_n(&mtk_autoreset_elapsed, elapsed, __ATOMIC_RELAXED);
++			mtk_log_telemetry(elapsed);
++		}
 +	}
-+	while (elapsed < reset_sec) {
-+		unsigned int step = (reset_sec - elapsed > 60U) ? 60U : (reset_sec - elapsed);
-+		IOSleep(step * 1000U);
-+		elapsed += step;
-+		mtk_log_telemetry(elapsed);
++	__atomic_store_n(&mtk_autoreset_remaining, reset_sec, __ATOMIC_RELEASE);
++	for (;;) {
++		IOSleep(1000U);
++		elapsed += 1U;
++		__atomic_store_n(&mtk_autoreset_elapsed, elapsed, __ATOMIC_RELAXED);
++		if ((elapsed % 60U) == 0U) {
++			mtk_log_telemetry(elapsed);
++		}
++		if (__atomic_load_n(&mtk_autoreset_cancel, __ATOMIC_ACQUIRE) != 0U) {
++			continue;
++		}
++		uint32_t rem = __atomic_load_n(&mtk_autoreset_remaining, __ATOMIC_ACQUIRE);
++		if (rem <= 1U) {
++			__atomic_store_n(&mtk_autoreset_remaining, 0U, __ATOMIC_RELEASE);
++			break;
++		}
++		__atomic_store_n(&mtk_autoreset_remaining, rem - 1U, __ATOMIC_RELEASE);
 +	}
 +	{
 +		char tbuf[128];
@@ -252,7 +279,7 @@ index d9b30eb..268ccf0 100644
  void
  load_init_program(proc_t p)
  {
-@@ -8189,6 +8432,30 @@ load_init_program(proc_t p)
+@@ -8189,6 +8459,30 @@ load_init_program(proc_t p)
  	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
  	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
  #endif

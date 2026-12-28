@@ -612,20 +612,23 @@ hid_asm.write_text("".join(f".globl {name}\n.set {name}, {va:#x}\n" for name, va
 hid_bindings_obj = OUT / "hid-original-bindings.o"
 run(["xcrun", "clang", "-target", TRIPLE, "-isysroot", sdk, "-c", str(hid_asm), "-o", str(hid_bindings_obj)])
 
-# 5c. Compile PJH110 physical buttons / HID glue and FocalTech FT3683G touch.
+# 5c. Compile PJH110 physical buttons / HID glue, FocalTech FT3683G touch, and MTU3 USB CDC-ACM serial.
 mtk_input_dir = DEVICE / "soc/mt6896/drivers/MtkInput"
 input_src = mtk_input_dir / "Pjh110Input.cpp"
 touch_src = mtk_input_dir / "Pjh110Touch.cpp"
+usb_src = DEVICE / "soc/mt6896/drivers/MtkUsb/Pjh110UsbSerial.cpp"
 input_obj = OUT / "Pjh110Input.o"
 touch_obj = OUT / "Pjh110Touch.o"
+usb_obj = OUT / "Pjh110UsbSerial.o"
 compile_iokit_cpp(input_src, input_obj, OUT / "input-compile.log")
 compile_iokit_cpp(touch_src, touch_obj, OUT / "touch-compile.log")
+compile_iokit_cpp(usb_src, usb_obj, OUT / "usb-compile.log")
 
 # 6. Archive into build/native-legacy-display/libNativeLegacyDisplay.late.a and write build-report.json
 archive = OUT / "libNativeLegacyDisplay.late.a"
 archive.unlink(missing_ok=True)
 run(["xcrun", "ar", "rcs", archive, legacy_late, bindings_obj, gop_late, aks_late, glue_obj,
-     hid_late, hid_bindings_obj, input_obj, touch_obj])
+     hid_late, hid_bindings_obj, input_obj, touch_obj, usb_obj])
 
 sources = [
     ROOT / "drivers/GopFramebuffer/NativeLegacyDisplay.cpp",
@@ -634,6 +637,7 @@ sources = [
     ROOT / "drivers/ShengHidInput/NativeHidInput.cpp",
     input_src,
     touch_src,
+    usb_src,
 ]
 report = {
     "source_sha256": {str(p.relative_to(ROOT)) if p.is_relative_to(ROOT) else str(p): sha(p) for p in sources},

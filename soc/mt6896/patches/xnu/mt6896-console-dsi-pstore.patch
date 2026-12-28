@@ -8,7 +8,7 @@ immediate -v verbose text console activation).
 
 --- a/pexpert/arm/pe_serial.c
 +++ b/pexpert/arm/pe_serial.c
-@@ -740,6 +740,134 @@
+@@ -740,6 +740,136 @@
  	const char *str,
  	struct pe_serial_functions *fns);
  
@@ -24,6 +24,7 @@ immediate -v verbose text console activation).
 +static bool mt6896_pstore_reset_done = false;
 +
 +extern void mt6896_pstore_putc(char c);
++extern void pjh110_usb_console_putc(uint8_t c);
 +
 +static void
 +mt6896_pstore_write_byte(uint8_t c)
@@ -63,6 +64,7 @@ immediate -v verbose text console activation).
 +		__asm__ volatile ("dsb st" ::: "memory");
 +	}
 +
++	pjh110_usb_console_putc(c);
 +	__atomic_store_n(&mt6896_pstore_busy, 0U, __ATOMIC_RELEASE);
 +}
 +
@@ -143,7 +145,7 @@ immediate -v verbose text console activation).
  static void
  register_serial_functions(struct pe_serial_functions *fns)
  {
-@@ -819,11 +946,18 @@
+@@ -819,11 +948,18 @@
  		return gPESF != NULL;
  	}
  
@@ -164,7 +166,7 @@ immediate -v verbose text console activation).
  	}
  
  	PE_parse_boot_argn("disable-uart-irq", &disable_uart_irq, sizeof(disable_uart_irq));
-@@ -960,6 +1094,7 @@
+@@ -960,6 +1096,7 @@
  	}
  #endif /* APPLE_UART */
  
