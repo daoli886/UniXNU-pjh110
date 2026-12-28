@@ -20,6 +20,7 @@
 #endif
 #include <kern/clock.h>
 #include <kern/task.h>
+#include <kern/thread.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/libkern.h>
@@ -202,6 +203,26 @@ class NativeUfs : public IOService {
 	uint32_t                  fBlockSize   = kBlockBytes;
 	bool                      fReady       = false;
 
+	struct PendingRead {
+		uint64_t           lba;
+		uint64_t           count;
+		IOMemoryDescriptor *buffer;
+		IOStorageCompletion completion;
+	};
+	static constexpr uint32_t kQueueSize = 64U;
+	PendingRead  fQueue[kQueueSize];
+	uint32_t     fQueueHead    = 0;
+	uint32_t     fQueueTail    = 0;
+	uint32_t     fQueueCount   = 0;
+	IOLock      *fQueueLock    = nullptr;
+	bool         fWorkerStarted = false;
+
+	static void workerEntry(void *param, wait_result_t waitResult) {
+		(void)waitResult;
+		static_cast<NativeUfs *>(param)->workerLoop();
+	}
+	void workerLoop();
+
 	uint32_t read32(uint32_t off) const {
 		return *reinterpret_cast<volatile uint32_t *>(fMmio + off);
 	}
@@ -223,7 +244,58 @@ public:
 	void free() override;
 
 	IOReturn readBlocks(uint64_t lba, uint64_t count, IOMemoryDescriptor *dst, uint64_t *actualBytes);
+	bool queueRead(uint64_t lba, uint64_t count, IOMemoryDescriptor *buffer,
+	               const IOStorageCompletion *completion);
 };
+
+void NativeUfs::workerLoop()
+{
+	for (;;) {
+		IOLockLock(fQueueLock);
+		while (fQueueCount == 0U) {
+			IOLockSleep(fQueueLock, &fQueueCount, THREAD_UNINT);
+		}
+		PendingRead req = fQueue[fQueueHead];
+		fQueueHead = (fQueueHead + 1U) % kQueueSize;
+		fQueueCount--;
+		IOLockUnlock(fQueueLock);
+
+		uint64_t actual = 0;
+		IOReturn status = readBlocks(req.lba, req.count, req.buffer, &actual);
+		if (req.completion.action != nullptr) {
+			req.completion.action(req.completion.target, req.completion.parameter,
+			                      status, actual);
+		}
+		if (req.buffer != nullptr) {
+			req.buffer->release();
+		}
+	}
+}
+
+bool NativeUfs::queueRead(uint64_t lba, uint64_t count, IOMemoryDescriptor *buffer,
+                          const IOStorageCompletion *completion)
+{
+	if (!fWorkerStarted || fQueueLock == nullptr || buffer == nullptr ||
+	    completion == nullptr || completion->action == nullptr) {
+		return false;
+	}
+	IOLockLock(fQueueLock);
+	if (fQueueCount >= kQueueSize) {
+		IOLockUnlock(fQueueLock);
+		return false;
+	}
+	PendingRead &slot = fQueue[fQueueTail];
+	slot.lba = lba;
+	slot.count = count;
+	slot.buffer = buffer;
+	slot.completion = *completion;
+	buffer->retain();
+	fQueueTail = (fQueueTail + 1U) % kQueueSize;
+	fQueueCount++;
+	IOLockWakeup(fQueueLock, &fQueueCount, true);
+	IOLockUnlock(fQueueLock);
+	return true;
+}
 
 OSDefineMetaClassAndStructors(NativeUfs, IOService)
 
@@ -282,9 +354,13 @@ IOReturn MtkUfsBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block,
 		return kIOReturnSuccess;
 	}
 
-	uint64_t actual = 0;
-	IOReturn status = fController->readBlocks(block + fBlockOffset, nblks, buffer, &actual);
-	completion->action(completion->target, completion->parameter, status, actual);
+	/* Complete asynchronously from the controller worker thread.  Calling
+	 * the upper-layer completion on the caller's stack re-enters APFS/cluster
+	 * code while its read path is still active (observed as sporadic .19/.29
+	 * hangs and IOMemoryDescriptor/vm_kern panics during dyld cache hashing). */
+	if (!fController->queueRead(block + fBlockOffset, nblks, buffer, completion)) {
+		return kIOReturnNoMemory;
+	}
 	return kIOReturnSuccess;
 }
 #endif
@@ -707,6 +783,20 @@ bool NativeUfs::start(IOService *provider)
 	}
 
 	fReady = true;
+
+	fQueueLock = IOLockAlloc();
+	if (!fQueueLock) {
+		return false;
+	}
+	{
+		thread_t worker = THREAD_NULL;
+		if (kernel_thread_start(&NativeUfs::workerEntry, this, &worker) != KERN_SUCCESS) {
+			IOLog("MtkUfs: async worker start failed\n");
+			return false;
+		}
+		fWorkerStarted = true;
+		thread_deallocate(worker);
+	}
 
 #if defined(MTK_UFS_PUBLISH_BLOCK) && MTK_UFS_PUBLISH_BLOCK
 	IOLog("MtkUfs: probeLun2 done, creating block device\n");
