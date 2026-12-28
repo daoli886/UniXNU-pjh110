@@ -191,10 +191,13 @@ class NativeUfs : public IOService {
 	uintptr_t                 fMmio        = 0;
 	IOBufferMemoryDescriptor *fDescBuf     = nullptr;
 	IOBufferMemoryDescriptor *fDataBuf     = nullptr;
+	IOBufferMemoryDescriptor *fVerifyBuf   = nullptr;
 	uint8_t                  *fDescVa      = nullptr;
 	uint8_t                  *fDataVa      = nullptr;
+	uint8_t                  *fVerifyVa    = nullptr;
 	uint64_t                  fDescPa      = 0;
 	uint64_t                  fDataPa      = 0;
+	uint64_t                  fVerifyPa    = 0;
 	IOLock                   *fGate        = nullptr;
 #if defined(MTK_UFS_PUBLISH_BLOCK) && MTK_UFS_PUBLISH_BLOCK
 	MtkUfsBlock              *fBlockDev      = nullptr;
@@ -234,7 +237,8 @@ class NativeUfs : public IOService {
 
 	bool adoptController();
 	IOReturn execScsiLocked(uint8_t lun, const uint8_t *cdb, uint32_t cdbLen,
-	                        uint32_t dataLen, bool isRead, uint8_t *outScsiStatus);
+	                        uint32_t dataLen, bool isRead, uint8_t *outScsiStatus,
+	                        uint8_t *dataVa = nullptr, uint64_t dataPa = 0);
 	bool probeLun2();
 	void inspectGptLocked();
 
@@ -417,26 +421,31 @@ bool NativeUfs::adoptController()
 	                             static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
 	fDescBuf = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, bufOpts, kDescBufBytes, 4096U);
 	fDataBuf = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, bufOpts, kMaxXferBytes, 4096U);
-	if (!fDescBuf || !fDataBuf) {
+	fVerifyBuf = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, bufOpts, kMaxXferBytes, 4096U);
+	if (!fDescBuf || !fDataBuf || !fVerifyBuf) {
 		IOLog("MtkUfs: DMA buffer allocation failed\n");
 		return false;
 	}
 
-	IOByteCount descLen = 0, dataLen = 0;
+	IOByteCount descLen = 0, dataLen = 0, verifyLen = 0;
 	fDescPa = fDescBuf->getPhysicalSegment(0, &descLen);
 	fDataPa = fDataBuf->getPhysicalSegment(0, &dataLen);
+	fVerifyPa = fVerifyBuf->getPhysicalSegment(0, &verifyLen);
 	fDescVa = static_cast<uint8_t *>(fDescBuf->getBytesNoCopy());
 	fDataVa = static_cast<uint8_t *>(fDataBuf->getBytesNoCopy());
+	fVerifyVa = static_cast<uint8_t *>(fVerifyBuf->getBytesNoCopy());
 
-	IOLog("MtkUfs: DMA descPa=0x%llx (%lu B) dataPa=0x%llx (%lu B)\n",
+	IOLog("MtkUfs: DMA descPa=0x%llx (%lu B) dataPa=0x%llx (%lu B) verifyPa=0x%llx (%lu B)\n",
 	      static_cast<unsigned long long>(fDescPa), static_cast<unsigned long>(descLen),
-	      static_cast<unsigned long long>(fDataPa), static_cast<unsigned long>(dataLen));
+	      static_cast<unsigned long long>(fDataPa), static_cast<unsigned long>(dataLen),
+	      static_cast<unsigned long long>(fVerifyPa), static_cast<unsigned long>(verifyLen));
 
-	if (!fDescPa || !fDataPa || descLen < kDescBufBytes || dataLen < kMaxXferBytes) {
+	if (!fDescPa || !fDataPa || !fVerifyPa || descLen < kDescBufBytes ||
+	    dataLen < kMaxXferBytes || verifyLen < kMaxXferBytes) {
 		IOLog("MtkUfs: DMA buffers not contiguous\n");
 		return false;
 	}
-	if (!cap64 && ((fDescPa >> 32) != 0 || (fDataPa >> 32) != 0)) {
+	if (!cap64 && ((fDescPa >> 32) != 0 || (fDataPa >> 32) != 0 || (fVerifyPa >> 32) != 0)) {
 		IOLog("MtkUfs: ERROR controller 64AS=0 but DMA PA > 4 GiB\n");
 		return false;
 	}
@@ -475,8 +484,12 @@ bool NativeUfs::adoptController()
 }
 
 IOReturn NativeUfs::execScsiLocked(uint8_t lun, const uint8_t *cdb, uint32_t cdbLen,
-                                   uint32_t dataLen, bool isRead, uint8_t *outScsiStatus)
+                                   uint32_t dataLen, bool isRead, uint8_t *outScsiStatus,
+                                   uint8_t *dataVa, uint64_t dataPa)
 {
+	uint8_t *xferVa = (dataVa != nullptr) ? dataVa : fDataVa;
+	uint64_t xferPa = (dataVa != nullptr) ? dataPa : fDataPa;
+
 	if (outScsiStatus) {
 		*outScsiStatus = 0xFFU;
 	}
@@ -510,8 +523,8 @@ IOReturn NativeUfs::execScsiLocked(uint8_t lun, const uint8_t *cdb, uint32_t cdb
 	// Build single PRDT entry (16 bytes at ucd + 0x100) when dataLen > 0
 	uint32_t prdtCount = 0U;
 	if (dataLen > 0U) {
-		prdt[0] = static_cast<uint32_t>(fDataPa);
-		prdt[1] = static_cast<uint32_t>(fDataPa >> 32);
+		prdt[0] = static_cast<uint32_t>(xferPa);
+		prdt[1] = static_cast<uint32_t>(xferPa >> 32);
 		prdt[2] = 0U;
 		prdt[3] = dataLen - 1U;
 		prdtCount = 1U;
@@ -531,7 +544,7 @@ IOReturn NativeUfs::execScsiLocked(uint8_t lun, const uint8_t *cdb, uint32_t cdb
 
 	// Flush descriptors and invalidate/clean data buffer before doorbell (non-coherent DMA)
 	if (dataLen > 0U) {
-		dcacheCleanInv(fDataVa, dataLen);
+		dcacheCleanInv(xferVa, dataLen);
 	}
 	dcacheCleanInv(ucd, 0x200U);
 	dcacheCleanInv(trd, 64U);
@@ -568,7 +581,7 @@ IOReturn NativeUfs::execScsiLocked(uint8_t lun, const uint8_t *cdb, uint32_t cdb
 	dcacheCleanInv(trd, 64U);
 	dcacheCleanInv(resp, kUcdRespLen);
 	if (dataLen > 0U && isRead) {
-		dcacheCleanInv(fDataVa, dataLen);
+		dcacheCleanInv(xferVa, dataLen);
 	}
 
 	uint32_t ocs        = trd[2] & 0xFFU;
@@ -750,10 +763,54 @@ IOReturn NativeUfs::readBlocks(uint64_t lba, uint64_t count, IOMemoryDescriptor 
 			__atomic_fetch_add(&native_ufs_read_errors, 1ULL, __ATOMIC_RELAXED);
 			break;
 		}
+		uint8_t scsi_verify = 0;
+		IOReturn vst = execScsiLocked(kMtkUfsMainLun, cdb, 10U, bytes, true,
+		                             &scsi_verify, fVerifyVa, fVerifyPa);
+		if (vst != kIOReturnSuccess || memcmp(fDataVa, fVerifyVa, bytes) != 0) {
+			uint32_t diff = 0;
+			while (diff < bytes && fDataVa[diff] == fVerifyVa[diff]) {
+				++diff;
+			}
+			if (diff >= bytes) {
+				diff = 0;
+			}
+			IOLog("MtkUfs: DMA MISMATCH lba=%llu count=%u vst=0x%x diff=%u a=%02x%02x%02x%02x b=%02x%02x%02x%02x\n",
+			      static_cast<unsigned long long>(curLba), chunk,
+			      static_cast<unsigned int>(vst), diff,
+			      static_cast<unsigned int>(fDataVa[diff]),
+			      static_cast<unsigned int>(fDataVa[diff + 1]),
+			      static_cast<unsigned int>(fDataVa[diff + 2]),
+			      static_cast<unsigned int>(fDataVa[diff + 3]),
+			      static_cast<unsigned int>(fVerifyVa[diff]),
+			      static_cast<unsigned int>(fVerifyVa[diff + 1]),
+			      static_cast<unsigned int>(fVerifyVa[diff + 2]),
+			      static_cast<unsigned int>(fVerifyVa[diff + 3]));
+		}
 		if (dst->writeBytes(doneBytes, fDataVa, bytes) != bytes) {
 			status = kIOReturnIOError;
 			__atomic_fetch_add(&native_ufs_read_errors, 1ULL, __ATOMIC_RELAXED);
 			break;
+		}
+		IOByteCount rb = dst->readBytes(doneBytes, fVerifyVa, bytes);
+		if (rb != bytes || memcmp(fDataVa, fVerifyVa, bytes) != 0) {
+			uint32_t diff = 0;
+			while (diff < bytes && fDataVa[diff] == fVerifyVa[diff]) {
+				++diff;
+			}
+			if (diff >= bytes) {
+				diff = 0;
+			}
+			IOLog("MtkUfs: DST MISMATCH lba=%llu count=%u rb=%llu diff=%u a=%02x%02x%02x%02x b=%02x%02x%02x%02x\n",
+			      static_cast<unsigned long long>(curLba), chunk,
+			      static_cast<unsigned long long>(rb), diff,
+			      static_cast<unsigned int>(fDataVa[diff]),
+			      static_cast<unsigned int>(fDataVa[diff + 1]),
+			      static_cast<unsigned int>(fDataVa[diff + 2]),
+			      static_cast<unsigned int>(fDataVa[diff + 3]),
+			      static_cast<unsigned int>(fVerifyVa[diff]),
+			      static_cast<unsigned int>(fVerifyVa[diff + 1]),
+			      static_cast<unsigned int>(fVerifyVa[diff + 2]),
+			      static_cast<unsigned int>(fVerifyVa[diff + 3]));
 		}
 		__atomic_fetch_add(&native_ufs_read_ops, 1ULL, __ATOMIC_RELAXED);
 		doneBytes += bytes;
@@ -906,6 +963,7 @@ void NativeUfs::free()
 {
 	if (fDescBuf) { fDescBuf->release(); fDescBuf = nullptr; }
 	if (fDataBuf) { fDataBuf->release(); fDataBuf = nullptr; }
+	if (fVerifyBuf) { fVerifyBuf->release(); fVerifyBuf = nullptr; }
 	if (fMmioMap) { fMmioMap->release(); fMmioMap = nullptr; }
 	if (fMmioDesc) { fMmioDesc->release(); fMmioDesc = nullptr; }
 	if (fGate) { IOLockFree(fGate); fGate = nullptr; }

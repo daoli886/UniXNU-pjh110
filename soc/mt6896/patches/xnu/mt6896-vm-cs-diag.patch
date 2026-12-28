@@ -2,19 +2,27 @@ diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
 index 5bf9f03..fad4c20 100644
 --- a/osfmk/vm/vm_fault.c
 +++ b/osfmk/vm/vm_fault.c
-@@ -2746,6 +2746,11 @@ vm_fault_cs_check_violation(
+@@ -2746,6 +2746,19 @@ vm_fault_cs_check_violation(
  		*cs_violation = FALSE;
  	} else if (VMP_CS_TAINTED(m, fault_page_size, fault_phys_offset)) {
  		/* tainted page */
-+		printf("MTK_CS_VIOL pid=%d off=0x%llx prot=0x%x wp=%d val=%d taint=%d\n",
++		printf("MTK_CS_VIOL pid=%d off=0x%llx prot=0x%x wp=%d val=%d taint=%d data=%02x%02x%02x%02x%02x%02x%02x%02x\n",
 +		    proc_selfpid(), (unsigned long long)(m->vmp_offset + object->paging_offset),
 +		    (unsigned int)prot, m->vmp_wpmapped,
 +		    VMP_CS_VALIDATED(m, fault_page_size, fault_phys_offset),
-+		    VMP_CS_TAINTED(m, fault_page_size, fault_phys_offset));
++		    VMP_CS_TAINTED(m, fault_page_size, fault_phys_offset),
++		    (unsigned int)((const uint8_t *)phystokv(((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(m)) << PAGE_SHIFT))[0],
++		    (unsigned int)((const uint8_t *)phystokv(((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(m)) << PAGE_SHIFT))[1],
++		    (unsigned int)((const uint8_t *)phystokv(((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(m)) << PAGE_SHIFT))[2],
++		    (unsigned int)((const uint8_t *)phystokv(((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(m)) << PAGE_SHIFT))[3],
++		    (unsigned int)((const uint8_t *)phystokv(((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(m)) << PAGE_SHIFT))[4],
++		    (unsigned int)((const uint8_t *)phystokv(((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(m)) << PAGE_SHIFT))[5],
++		    (unsigned int)((const uint8_t *)phystokv(((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(m)) << PAGE_SHIFT))[6],
++		    (unsigned int)((const uint8_t *)phystokv(((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(m)) << PAGE_SHIFT))[7]);
  		*cs_violation = TRUE;
  	} else if (!cs_enforcement_enabled) {
  		/* no further code-signing enforcement */
-@@ -7706,6 +7711,8 @@ vm_page_validate_cs_fast(
+@@ -7706,6 +7719,8 @@ vm_page_validate_cs_fast(
  		 * need to re-validate. ]
  		 */
  		vm_object_lock_assert_exclusive(object);
