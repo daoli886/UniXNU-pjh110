@@ -91,6 +91,150 @@ void finishUnitScalePolicy(bool keep)
 }
 } // namespace
 
+// User-client proxy for the iOS 16 IOMobileFramebuffer.framework on the
+// 21H461 IOMobileFramebufferUserClient ABI. Every selector is forwarded to the
+// real IOMobileFramebufferUserClient created by NativeLegacyDisplay::newUserClient.
+// Selector 5 (SwapEnd CLCDTransaction) needs a layout translation because
+// 20H392 sends 1132 bytes while the 21H461 dispatcher requires 1288 bytes and
+// rejects smaller input before reaching IOMobileFramebufferLegacy.
+class Pjh110DisplayProxyClient : public IOUserClient {
+	OSDeclareDefaultStructors(Pjh110DisplayProxyClient)
+public:
+	IOUserClient *realClient = nullptr;
+	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
+		IOExternalMethodDispatch *dispatch = nullptr, OSObject *target = nullptr,
+		void *reference = nullptr) override;
+	IOReturn registerNotificationPort(mach_port_t port, UInt32 type,
+		io_user_reference_t refCon) override;
+	IOReturn getNotificationSemaphore(UInt32 notification_type, semaphore_t *semaphore) override;
+	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
+		IOMemoryDescriptor **memory) override;
+};
+OSDefineMetaClassAndStructors(Pjh110DisplayProxyClient, IOUserClient)
+
+IOReturn Pjh110DisplayProxyClient::externalMethod(uint32_t selector,
+	IOExternalMethodArguments *arguments, IOExternalMethodDispatch *dispatch,
+	OSObject *target, void *reference)
+{
+	if (!realClient) {
+		return kIOReturnNotReady;
+	}
+	if (selector == 5U && arguments && arguments->structureInput &&
+	    !arguments->structureInputDescriptor && arguments->structureInputSize == 1132U) {
+		uint8_t *converted = static_cast<uint8_t *>(IOMalloc(1288U));
+		if (!converted) {
+			return kIOReturnNoMemory;
+		}
+		bzero(converted, 1288U);
+		const uint8_t *source = static_cast<const uint8_t *>(arguments->structureInput);
+		// 0x000..0x03f pointers/flags stay at the same offsets.
+		memcpy(converted, source, 0x40U);
+		// 0x040..0x25f moved by +0x48 (72 bytes inserted at 0x40).
+		memcpy(converted + 0x88U, source + 0x40U, 0x220U);
+		// 0x260..0x2e5 moved by +0x6c (another 36 bytes inserted before 0x260).
+		memcpy(converted + 0x2ccU, source + 0x260U, 0x86U);
+		// Entitlement flag checked by the 21H461 selector-5 dispatcher.
+		converted[0x3e7U] = source[0x36fU];
+		// Per-layer tail bytes 0x467..0x46b moved by +0x9c.
+		memcpy(converted + 0x503U, source + 0x467U, 5U);
+		IOExternalMethodArguments adjusted = *arguments;
+		adjusted.structureInput = converted;
+		adjusted.structureInputSize = 1288U;
+		IOReturn status = realClient->externalMethod(selector, &adjusted, dispatch, target, reference);
+		IOFree(converted, 1288U);
+		return status;
+	}
+	return realClient->externalMethod(selector, arguments, dispatch, target, reference);
+}
+
+IOReturn Pjh110DisplayProxyClient::registerNotificationPort(mach_port_t port,
+	UInt32 type, io_user_reference_t refCon)
+{
+	if (!realClient) {
+		return kIOReturnNotReady;
+	}
+	return realClient->registerNotificationPort(port, type, refCon);
+}
+
+IOReturn Pjh110DisplayProxyClient::getNotificationSemaphore(UInt32 notification_type,
+	semaphore_t *semaphore)
+{
+	if (!realClient) {
+		return kIOReturnNotReady;
+	}
+	return realClient->getNotificationSemaphore(notification_type, semaphore);
+}
+
+IOReturn Pjh110DisplayProxyClient::clientMemoryForType(UInt32 type,
+	IOOptionBits *options, IOMemoryDescriptor **memory)
+{
+	if (!realClient) {
+		return kIOReturnNotReady;
+	}
+	return realClient->clientMemoryForType(type, options, memory);
+}
+
+extern "C" IOReturn pjh110_display_wrap_user_client(task_t task, void *security,
+	UInt32 type, IOUserClient *real, IOUserClient **out)
+{
+	if (!out || !real) {
+		return kIOReturnBadArgument;
+	}
+	if (!gActiveLegacyDisplay) {
+		return kIOReturnNotReady;
+	}
+	Pjh110DisplayProxyClient *proxy = OSTypeAlloc(Pjh110DisplayProxyClient);
+	if (!proxy) {
+		return kIOReturnNoMemory;
+	}
+	proxy->realClient = real;
+	if (!proxy->initWithTask(task, security, type, nullptr)) {
+		proxy->release();
+		return kIOReturnBadArgument;
+	}
+	if (!proxy->attach(gActiveLegacyDisplay)) {
+		proxy->release();
+		return kIOReturnUnsupported;
+	}
+	if (!proxy->start(gActiveLegacyDisplay)) {
+		proxy->detach(gActiveLegacyDisplay);
+		proxy->release();
+		return kIOReturnUnsupported;
+	}
+	*out = proxy;
+	return kIOReturnSuccess;
+}
+
+// iOS 16 backboardd looks up the display controller by the class name
+// AppleH1CLCD/AppleM2CLCD before calling IOMobileFramebufferOpen().  Publish a
+// shim with that class name whose user client forwards to the real
+// NativeLegacyDisplay service so backboardd's display setup path succeeds.
+class AppleH1CLCD : public IOService {
+	OSDeclareDefaultStructors(AppleH1CLCD)
+public:
+	bool start(IOService *provider) override;
+	IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **handler) override;
+};
+OSDefineMetaClassAndStructors(AppleH1CLCD, IOService)
+
+bool AppleH1CLCD::start(IOService *provider)
+{
+	if (!IOService::start(provider)) {
+		return false;
+	}
+	registerService();
+	IOLog("MtkDisplay: AppleH1CLCD compatibility shim registered\n");
+	return true;
+}
+
+IOReturn AppleH1CLCD::newUserClient(task_t task, void *security, UInt32 type, IOUserClient **handler)
+{
+	if (!gActiveLegacyDisplay) {
+		return kIOReturnNotReady;
+	}
+	return gActiveLegacyDisplay->newUserClient(task, security, type, handler);
+}
+
 extern "C" {
 
 // Telemetry exported for mtk_autoreset_thread / panic diagnostics
@@ -109,6 +253,11 @@ volatile int native_legacy_transfer_status = -1;
 volatile uint64_t native_legacy_transfer_bytes = 0;
 volatile uint32_t native_legacy_frame_count = 0;
 volatile uint32_t native_legacy_client_calls = 0;
+volatile uint32_t native_legacy_client_ok_count = 0;
+volatile uint32_t native_legacy_client_fail_count = 0;
+volatile int32_t native_legacy_client_last_pid = -1;
+volatile uint32_t native_legacy_client_last_type = 0;
+volatile uint32_t native_legacy_client_last_status = 0xdeadbeefU;
 volatile uint32_t native_legacy_retirement_calls = 0;
 volatile uint32_t native_legacy_vsync_sent = 0;
 volatile uint32_t native_legacy_vsync_hz = 0;
@@ -455,6 +604,9 @@ void native_legacy_client_enter(task_t task, uint32_t type)
 	int pid = (task != TASK_NULL && get_bsdtask_info(task) != nullptr)
 	          ? proc_pid(static_cast<proc_t>(get_bsdtask_info(task)))
 	          : 0;
+	__atomic_store_n(&native_legacy_client_last_pid, pid, __ATOMIC_RELAXED);
+	__atomic_store_n(&native_legacy_client_last_type, type, __ATOMIC_RELAXED);
+	__atomic_store_n(&native_legacy_client_last_status, 0xdeadbeefU, __ATOMIC_RELAXED);
 	if (n <= 8U) {
 		IOLog("MtkDisplay: client open #%u pid=%d type=%u\n", n, pid, type);
 	}
@@ -462,6 +614,12 @@ void native_legacy_client_enter(task_t task, uint32_t type)
 
 void native_legacy_client_observed(IOReturn status, IOUserClient *client)
 {
+	__atomic_store_n(&native_legacy_client_last_status, (uint32_t)status, __ATOMIC_RELAXED);
+	if (status == kIOReturnSuccess) {
+		__atomic_add_fetch(&native_legacy_client_ok_count, 1U, __ATOMIC_RELAXED);
+	} else {
+		__atomic_add_fetch(&native_legacy_client_fail_count, 1U, __ATOMIC_RELAXED);
+	}
 	if (native_legacy_client_calls <= 8U || status != kIOReturnSuccess) {
 		const char *cls = (client && client->getMetaClass()) ? client->getMetaClass()->getClassName() : "(null)";
 		IOLog("MtkDisplay: client result status=0x%x class=%s\n",
@@ -722,6 +880,18 @@ void native_legacy_display_late_probe(void)
 				if (started && phase == 4U) {
 					gActiveLegacyDisplay = display;
 					gActiveGopNub = nub;
+					static AppleH1CLCD *sAppleH1CLCD = nullptr;
+					if (sAppleH1CLCD == nullptr) {
+						AppleH1CLCD *shim = new AppleH1CLCD;
+						if (shim != nullptr && shim->init()) {
+							if (shim->attach(nub) && shim->start(nub)) {
+								sAppleH1CLCD = shim;
+							} else {
+								shim->detach(nub);
+								shim->release();
+							}
+						}
+					}
 					native_legacy_stage = 10U;
 					finishUnitScalePolicy(true);
 					OSSafeReleaseNULL(dtParent);

@@ -66,7 +66,6 @@ size_mib = 60
 loader = "firmware"
 title = "UniXNU - OPPO Reno11 (iOS 16.7.16)"
 kernel_args = [
-  "-v",
   "debug=0x14e",
   "-no_slto_panic",
   # SMP: mt6896-smp-8cpu-clusters.patch raises MAX_CPUS 4->8 and
@@ -127,6 +126,9 @@ unique_chip_id = "504A483131303031"
 # skips waiting for an ApplePMGRNub and no longer panics with "AMFI: No PMGR?"
 # (AppleMobileFileIntegrity ConfigurationSettings.cpp:235).
 "vmm-present" = 1
+# MT6896 has no Apple PMGR/SEP or display wrangler; disable idle sleep in
+# IOPMrootDomain (gSleepDisabledFlag) so SpringBoard can keep running.
+"sleep-disabled" = 1
 
 [bootimg.image]
 header_version = 2

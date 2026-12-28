@@ -1,0 +1,328 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8187,6 +8187,11 @@
+ extern volatile uint32_t native_legacy_transfer_calls;
+ extern volatile uint32_t native_legacy_frame_count;
+ extern volatile uint32_t native_legacy_client_calls;
++extern volatile uint32_t native_legacy_client_ok_count;
++extern volatile uint32_t native_legacy_client_fail_count;
++extern volatile int32_t native_legacy_client_last_pid;
++extern volatile uint32_t native_legacy_client_last_type;
++extern volatile uint32_t native_legacy_client_last_status;
+ extern volatile uint32_t native_legacy_vsync_sent;
+ extern volatile uint32_t native_legacy_vsync_hz;
+ extern volatile uint32_t native_legacy_vsync_events[6];
+@@ -8275,6 +8280,16 @@
+ 	    (unsigned int)__atomic_load_n(&native_aks_calls, __ATOMIC_RELAXED));
+ 	mtk_pstore_puts(tbuf);
+ 
++	snprintf(tbuf, sizeof(tbuf),
++	    "*** MT6896 DISPLAYCLIENT: calls=%u ok=%u fail=%u lastpid=%d lasttype=%u laststatus=0x%x\n",
++	    (unsigned int)__atomic_load_n(&native_legacy_client_calls, __ATOMIC_RELAXED),
++	    (unsigned int)__atomic_load_n(&native_legacy_client_ok_count, __ATOMIC_RELAXED),
++	    (unsigned int)__atomic_load_n(&native_legacy_client_fail_count, __ATOMIC_RELAXED),
++	    (int)__atomic_load_n(&native_legacy_client_last_pid, __ATOMIC_RELAXED),
++	    (unsigned int)__atomic_load_n(&native_legacy_client_last_type, __ATOMIC_RELAXED),
++	    (unsigned int)__atomic_load_n(&native_legacy_client_last_status, __ATOMIC_RELAXED));
++	mtk_pstore_puts(tbuf);
++
+ 	pbuf[0] = '\0';
+ 	for (int pid = 1; pid <= 512; ++pid) {
+ 		char name[32];
+@@ -8390,20 +8405,79 @@
+ 	return error;
+ }
+ 
++
++extern volatile int native_bindfs_boot_mount;
++
++static int
++mtk_preboot_mkdirs(proc_t p, user_addr_t scratch)
++{
++	static const char *const paths[] = {
++		"/private/var/mtk_preboot",
++		"/private/var/mtk_preboot/Cryptexes",
++		"/private/var/mtk_preboot/Cryptexes/OS",
++	};
++	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
++		struct mkdir_args request = { .path = scratch + 0x800, .mode = 0755 };
++		int32_t result = 0;
++		int error = copyout(paths[i], request.path, strlen(paths[i]) + 1);
++		if (error) {
++			return error;
++		}
++		error = mkdir(p, &request, &result);
++		if (error && error != EEXIST) {
++			return error;
++		}
++	}
++	return 0;
++}
++
++static int
++mtk_preboot_graft_mount(proc_t p, user_addr_t scratch)
++{
++	int error = mtk_preboot_mkdirs(p, scratch);
++	if (error) {
++		printf("mtk_preboot_graft: mkdir failed: %d\n", error);
++		return error;
++	}
++	struct mount_args request = {
++		.type = scratch + 0xa00,
++		.path = scratch + 0xa20,
++		.flags = MNT_RDONLY,
++		.data = scratch + 0xb00,
++	};
++	int32_t result = 0;
++	if ((error = copyout("bindfs", request.type, 7)) != 0 ||
++	    (error = copyout("/private/preboot", request.path, sizeof("/private/preboot"))) != 0 ||
++	    (error = copyout("/private/var/mtk_preboot", request.data, sizeof("/private/var/mtk_preboot"))) != 0) {
++		printf("mtk_preboot_graft: copyout failed: %d\n", error);
++		return error;
++	}
++	native_bindfs_boot_mount = 1;
++	error = mount(p, &request, &result);
++	native_bindfs_boot_mount = 0;
++	printf("mtk_preboot_graft: bindfs /private/var/mtk_preboot at /private/preboot -> error=%d result=%d\n",
++	    error, result);
++	return error;
++}
++
+ static int
+-mtk_systemos_mount(proc_t p, user_addr_t scratch)
++mtk_systemos_mount(proc_t p, user_addr_t scratch, user_addr_t *envp)
+ {
+-	static const char volume_uuid[] = "8846FE78-2910-4297-AF97-D59BB6F8FC16";
++	static const char volume_uuid[] = "96096B28-B6DC-4BC7-9D3A-2632A0FE53F1";
++	static const char mountpoint[] = "/private/preboot/Cryptexes/OS";
++	static const char cache_env[] = "DYLD_SHARED_CACHE_DIR=/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld";
++	static const char fallback_env[] = "DYLD_FALLBACK_LIBRARY_PATH=/private/preboot/Cryptexes/OS/usr/lib";
+ 	char device_path[64] = {0};
+ 	user64_addr_t spec = scratch + 0x160;
+ 	uint8_t mount_data[0x150] = {0};
+-	uint64_t mount_flags = MNT_RDONLY | MNT_UNION;
++	uint64_t mount_flags = MNT_RDONLY;
+ 	uint16_t mount_mode = 1;
+ 	uint32_t anonymous_owner = 99;
++	user64_addr_t env_vector[3] = { scratch + 0x400, scratch + 0x600, USER_ADDR_NULL };
+ 	struct mount_args request = {
+ 		.type = scratch + 0x100,
+ 		.path = scratch + 0x120,
+-		.flags = MNT_RDONLY | MNT_UNION,
++		.flags = MNT_RDONLY,
+ 		.data = scratch + 0x200,
+ 	};
+ 	int error = 0;
+@@ -8420,22 +8494,30 @@
+ 	memcpy(mount_data + 0x144, &anonymous_owner, sizeof(anonymous_owner));
+ 	memcpy(mount_data + 0x148, &anonymous_owner, sizeof(anonymous_owner));
+ 	if ((error = copyout("apfs", request.type, 5)) != 0 ||
+-	    (error = copyout("/", request.path, 2)) != 0 ||
++	    (error = copyout(mountpoint, request.path, sizeof(mountpoint))) != 0 ||
+ 	    (error = copyout(device_path, spec, strlen(device_path) + 1)) != 0 ||
+ 	    (error = copyout(mount_data, request.data, sizeof(mount_data))) != 0) {
+ 		printf("mtk_systemos_mount: copyout failed: %d\n", error);
+ 		return error;
+ 	}
+ 	error = mount(p, &request, &result);
+-	printf("mtk_systemos_mount: %s at / (read-only union) -> error=%d result=%d\n",
+-	    device_path, error, result);
++	printf("mtk_systemos_mount: %s at %s (read-only) -> error=%d result=%d\n",
++	    device_path, mountpoint, error, result);
+ 	if (error == 0) {
++		if ((error = copyout(cache_env, scratch + 0x400, strlen(cache_env) + 1)) != 0 ||
++		    (error = copyout(fallback_env, scratch + 0x600, strlen(fallback_env) + 1)) != 0 ||
++		    (error = copyout(env_vector, scratch + 0x500, sizeof(env_vector))) != 0) {
++			printf("mtk_systemos_mount: env copyout failed: %d\n", error);
++			return error;
++		}
++		*envp = scratch + 0x500;
+ 		/* Bit 3 tells the original dyld to skip libignition's preboot mount
+ 		 * (this device has no Preboot APFS volume with role 0x10; SystemOS is
+-		 * already mounted read-only as the union upper layer). */
++		 * mounted read-only at /private/preboot and dyld finds its cache via
++		 * DYLD_SHARED_CACHE_DIR). */
+ 		dyld_flags |= UINT64_C(8);
+ 		commpage_update_dyld_flags(dyld_flags);
+-		printf("mtk_systemos_mount: dyld_flags=0x%llx (skip ignition)\n", dyld_flags);
++		printf("mtk_systemos_mount: dyld_flags=0x%llx (skip ignition, env cache dir)\n", dyld_flags);
+ 	}
+ 	return error;
+ }
+@@ -8460,14 +8542,23 @@
+ 	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
+ #endif
+ 	{
+-		int systemos_error = mtk_systemos_mount(p, (user_addr_t)scratch_addr);
+-		if (systemos_error != 0) {
+-			printf("load_init_program: SystemOS mount failed: %d\n", systemos_error);
++		int mtk_data_err = mtk_data_mount(p, (user_addr_t)scratch_addr);
++		int systemos_error = mtk_data_err;
++		if (mtk_data_err != 0) {
++			printf("load_init_program: RamBlock Data mount failed: %d\n", mtk_data_err);
+ 		} else {
+-			int mtk_data_err = mtk_data_mount(p, (user_addr_t)scratch_addr);
+-			if (mtk_data_err != 0) {
+-				printf("load_init_program: RamBlock Data mount failed: %d\n", mtk_data_err);
++			int graft_error = mtk_preboot_graft_mount(p, (user_addr_t)scratch_addr);
++			if (graft_error != 0) {
++				printf("load_init_program: preboot bindfs mount failed: %d\n", graft_error);
++				systemos_error = graft_error;
++			} else {
++				systemos_error = mtk_systemos_mount(p, (user_addr_t)scratch_addr, &init_envp);
++				if (systemos_error != 0) {
++					printf("load_init_program: SystemOS mount failed: %d\n", systemos_error);
++				}
+ 			}
++		}
++		if (systemos_error == 0) {
+ 			static int mtk_autoreset_armed;
+ 			unsigned int reset_sec = 300U;
+ 			PE_parse_boot_argn("mtk-autoreset", &reset_sec, sizeof(reset_sec));
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -2627,7 +2627,7 @@
+ #if XNU_TARGET_OS_OSX
+ #define PREBOOT_CRYPTEX_PATH "/System/Volumes/Preboot/Cryptexes"
+ #else
+-#define PREBOOT_CRYPTEX_PATH "/private/preboot/Cryptexes"
++#define PREBOOT_CRYPTEX_PATH "/private/preboot/Cryptexes/OS"
+ #endif
+ 			error = vnode_lookup(PREBOOT_CRYPTEX_PATH, 0, &preboot_vp, vfs_context_current());
+ 			if ((error || srfmp->vp->v_mount != preboot_vp->v_mount)
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -305,6 +305,27 @@
+ 	bytes_copied = 0;
+ 
+ 	/*
++	 * mt6896: standalone cryptex dylibs without root-volume symlinks (e.g.
++	 * /usr/lib/libobjc-trampolines.dylib) live in the SystemOS cryptex mounted
++	 * at the canonical /private/preboot/Cryptexes/OS.  Resolve /usr/lib paths
++	 * there when present so dyld finds them under the sandbox-allowed prefix.
++	 */
++	if (strncmp(cnp->cn_pnbuf, "/usr/lib/", 9) == 0) {
++		size_t mtk_len = strlen(cnp->cn_pnbuf);
++		if (mtk_len + 29 < cnp->cn_pnlen) {
++			char mtk_alt[MAXPATHLEN];
++			vnode_t mtk_vp = NULLVP;
++			memcpy(mtk_alt, "/private/preboot/Cryptexes/OS", 29);
++			memcpy(mtk_alt + 29, cnp->cn_pnbuf, mtk_len + 1);
++			if (vnode_lookup(mtk_alt, 0, &mtk_vp, ctx) == 0) {
++				vnode_put(mtk_vp);
++				memcpy(cnp->cn_pnbuf, mtk_alt, mtk_len + 30);
++				ndp->ni_pathlen = (u_int)mtk_len + 30;
++			}
++		}
++	}
++
++	/*
+ 	 * Since the name cache may contain positive entries of
+ 	 * the incorrect case, force lookup() to bypass the cache
+ 	 * and call directly into the filesystem for each path
+diff --git a/osfmk/mach/task.defs b/osfmk/mach/task.defs
+--- a/osfmk/mach/task.defs
++++ b/osfmk/mach/task.defs
+@@ -132,34 +132,18 @@
+  *	Stash a handful of ports for the target task; child
+  *	tasks inherit this stash at task_create time.
+  */
+-#if LIBSYSCALL_INTERFACE
+ routine	mach_ports_register(
+ 		target_task	: task_t;
+ 		init_port_set	: mach_port_array_t =
+ 					^array[] of mach_port_t);
+-#else
+-routine	_kernelrpc_mach_ports_register3(
+-		target_task	: task_t;
+-		port1           : mach_port_t;
+-		port2           : mach_port_t;
+-		port3           : mach_port_t);
+-#endif
+ 
+ /*
+  *	Retrieve the stashed ports for the target task.
+  */
+-#if LIBSYSCALL_INTERFACE
+ routine	mach_ports_lookup(
+ 		target_task	: task_t;
+ 	out	init_port_set	: mach_port_array_t =
+ 					^array[] of mach_port_t);
+-#else
+-routine	_kernelrpc_mach_ports_lookup3(
+-		target_task	: task_t;
+-	out	port1		: mach_port_t;
+-	out	port2		: mach_port_t;
+-	out	port3		: mach_port_t);
+-#endif
+ 
+ /*
+  *      Returns information about the target task.
+diff --git a/osfmk/kern/ipc_tt.c b/osfmk/kern/ipc_tt.c
+--- a/osfmk/kern/ipc_tt.c
++++ b/osfmk/kern/ipc_tt.c
+@@ -2396,6 +2396,61 @@
+ 	return KERN_SUCCESS;
+ }
+ 
++
++kern_return_t
++mach_ports_register(
++	task_t                  task,
++	mach_port_array_t       memory,
++	mach_msg_type_number_t  portsCnt)
++{
++	ipc_port_t ports[TASK_PORT_REGISTER_MAX];
++	mach_msg_type_number_t i;
++
++	if ((task == TASK_NULL) || (portsCnt > TASK_PORT_REGISTER_MAX) ||
++	    (portsCnt && memory == NULL)) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	for (i = 0; i < portsCnt; i++) {
++		ports[i] = memory[i].port;
++	}
++	for (; i < TASK_PORT_REGISTER_MAX; i++) {
++		ports[i] = IP_NULL;
++	}
++	kern_return_t kr = _kernelrpc_mach_ports_register3(task, ports[0], ports[1], ports[2]);
++	if (portsCnt != 0) {
++		mach_port_array_free(memory, portsCnt);
++	}
++	return kr;
++}
++
++kern_return_t
++mach_ports_lookup(
++	task_t                  task,
++	mach_port_array_t       *portsp,
++	mach_msg_type_number_t  *portsCnt)
++{
++	mach_port_array_t ports;
++
++	if (task == TASK_NULL) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	ports = mach_port_array_alloc(TASK_PORT_REGISTER_MAX,
++	    Z_WAITOK | Z_ZERO | Z_NOFAIL);
++	itk_lock(task);
++	if (!task->ipc_active) {
++		itk_unlock(task);
++		mach_port_array_free(ports, TASK_PORT_REGISTER_MAX);
++		return KERN_INVALID_ARGUMENT;
++	}
++	for (int i = 0; i < TASK_PORT_REGISTER_MAX; i++) {
++		ports[i].port = ipc_port_copy_send_any(task->itk_registered[i]);
++	}
++	itk_unlock(task);
++	*portsp = ports;
++	*portsCnt = TASK_PORT_REGISTER_MAX;
++	return KERN_SUCCESS;
++}
++
+ static kern_return_t
+ task_conversion_eval_internal(
+ 	task_t             caller,

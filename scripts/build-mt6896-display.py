@@ -322,6 +322,42 @@ for idx in range(168, 358):
 header += '};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)==0x18a0,"Actual original instance extent");\n'
 (OUT / "OriginalLegacyFramebufferABI.h").write_text(header, encoding="utf-8")
 
+# 1b. Wrap every NativeLegacyDisplay user client so the 20H392/21H461 display
+# ABI bridge in Pjh110DisplayGlue.cpp is applied to backboardd's clients too.
+# Upstream NativeLegacyDisplay::newUserClient calls the base Apple method
+# directly; inject one call at that site when the pinned core is clean.
+def ensure_nativelegacy_userclient_hook() -> None:
+    src = ROOT / "drivers/GopFramebuffer/NativeLegacyDisplay.cpp"
+    text = src.read_text(encoding="utf-8")
+    if "pjh110_display_wrap_user_client" in text:
+        return
+    decl_anchor = 'extern "C" void native_legacy_client_observed(IOReturn,IOUserClient *);\n'
+    decl = 'extern "C" IOReturn pjh110_display_wrap_user_client(task_t,void *,UInt32,IOUserClient *,IOUserClient **);\n'
+    old = '''    IOReturn newUserClient(task_t task,void *security,UInt32 type,IOUserClient **client) override {
+        native_legacy_client_enter(task,type);
+        IOReturn status=IOMobileFramebufferLegacy::newUserClient(task,security,type,client);
+        native_legacy_client_observed(status,status==kIOReturnSuccess && client?*client:nullptr);return status;
+    }
+'''
+    new = '''    IOReturn newUserClient(task_t task,void *security,UInt32 type,IOUserClient **client) override {
+        native_legacy_client_enter(task,type);
+        IOReturn status=IOMobileFramebufferLegacy::newUserClient(task,security,type,client);
+        if(status==kIOReturnSuccess && client && *client) {
+            IOUserClient *wrapped=nullptr;
+            IOReturn wrapStatus=pjh110_display_wrap_user_client(task,security,type,*client,&wrapped);
+            if(wrapStatus==kIOReturnSuccess && wrapped) { *client=wrapped; }
+        }
+        native_legacy_client_observed(status,status==kIOReturnSuccess && client?*client:nullptr);return status;
+    }
+'''
+    if text.count(decl_anchor) != 1 or text.count(old) != 1:
+        raise SystemExit("NativeLegacyDisplay.cpp no longer matches the expected upstream newUserClient hook site")
+    text = text.replace(decl_anchor, decl_anchor + decl, 1).replace(old, new, 1)
+    src.write_text(text, encoding="utf-8")
+
+
+ensure_nativelegacy_userclient_hook()
+
 # 2. Build NativeLegacyDisplay and NativeGOPPresenter via upstream build-arm-driver.py
 print(run(["python3", ROOT / "scripts/build-arm-driver.py", "NativeLegacyDisplay"], text=True), end="")
 print(run(["python3", ROOT / "scripts/build-arm-driver.py", "NativeGOPPresenter"], text=True), end="")

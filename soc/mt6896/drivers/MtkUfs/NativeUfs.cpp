@@ -48,7 +48,8 @@ constexpr uint32_t kDescBufBytes   = 16384U;
 constexpr uint64_t kIosOsPartStartLba    = 51990528ULL;
 constexpr uint64_t kRootApfsBlocks       = 1375744ULL;
 constexpr uint64_t kSystemOsWindowStart  = kIosOsPartStartLba + kRootApfsBlocks; // 53366272
-constexpr uint64_t kSystemOsWindowBlocks = 669960ULL;
+constexpr uint64_t kSystemOsApfsStart    = kSystemOsWindowStart + 256ULL;
+constexpr uint64_t kSystemOsApfsBlocks   = 669696ULL;
 constexpr const char *kSystemOsVolumeUuid = "96096B28-B6DC-4BC7-9D3A-2632A0FE53F1";
 
 // UFSHCI MMIO offsets
@@ -885,7 +886,7 @@ bool NativeUfs::start(IOService *provider)
 	if (!fSystemOsBlock) {
 		IOLog("MtkUfs: SystemOS block allocation failed\n");
 	} else if (!fSystemOsBlock->init(static_cast<OSDictionary *>(nullptr)) ||
-	           !fSystemOsBlock->configure(this, kSystemOsWindowStart, kSystemOsWindowBlocks, fBlockSize)) {
+	           !fSystemOsBlock->configure(this, kSystemOsApfsStart, kSystemOsApfsBlocks, fBlockSize)) {
 		IOLog("MtkUfs: SystemOS block init/configure failed\n");
 		fSystemOsBlock->release();
 		fSystemOsBlock = nullptr;
@@ -899,9 +900,9 @@ bool NativeUfs::start(IOService *provider)
 		fSystemOsBlock->release();
 		fSystemOsBlock = nullptr;
 	} else {
-		IOLog("MtkUfs: published SystemOS window LUN block %llu (%llu x %u B, read-only)\n",
-		      static_cast<unsigned long long>(kSystemOsWindowStart),
-		      static_cast<unsigned long long>(kSystemOsWindowBlocks), fBlockSize);
+		IOLog("MtkUfs: published SystemOS APFS LUN block %llu (%llu x %u B, read-only)\n",
+		      static_cast<unsigned long long>(kSystemOsApfsStart),
+		      static_cast<unsigned long long>(kSystemOsApfsBlocks), fBlockSize);
 	}
 #else
 	native_ufs_root_step = 3;
