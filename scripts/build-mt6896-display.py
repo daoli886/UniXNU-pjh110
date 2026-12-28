@@ -322,10 +322,67 @@ for idx in range(168, 358):
 header += '};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)==0x18a0,"Actual original instance extent");\n'
 (OUT / "OriginalLegacyFramebufferABI.h").write_text(header, encoding="utf-8")
 
-# 2. Build NativeLegacyDisplay, NativeGOPPresenter, and NativeKeyStoreEvents via upstream build-arm-driver.py
+# 2. Build NativeLegacyDisplay and NativeGOPPresenter via upstream build-arm-driver.py
 print(run(["python3", ROOT / "scripts/build-arm-driver.py", "NativeLegacyDisplay"], text=True), end="")
 print(run(["python3", ROOT / "scripts/build-arm-driver.py", "NativeGOPPresenter"], text=True), end="")
-print(run(["python3", ROOT / "scripts/build-arm-driver.py", "NativeKeyStoreEvents"], text=True), end="")
+
+# Helper to build a C++ object using XNU's IOPlatformExpert.cpo.json compile record
+recipe = ROOT / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"
+record = json.loads(recipe.read_text(encoding="utf-8").strip().rstrip(","))
+
+
+def compile_iokit_cpp(src_path: Path, dst_obj: Path, log_path: Path, extra_flags: list[str] | None = None) -> None:
+    cmd = []
+    args = record["arguments"]
+    i = 0
+    while i < len(args):
+        val = args[i]
+        if val == record["file"]:
+            cmd.append(str(src_path))
+        elif val == "-o":
+            cmd.extend(["-o", str(dst_obj)])
+            i += 1
+        elif val in ("-MF", "-MJ"):
+            i += 1
+        elif val == "-Xclang" and i + 1 < len(args) and args[i + 1].startswith("-W"):
+            i += 1
+        elif not val.startswith("-W") and val not in ("-MD", "-MP"):
+            cmd.append(val)
+        i += 1
+    cmd.extend([
+        "-Wall", "-Wextra", "-Werror",
+        "-Wno-unused-parameter",
+        "-Wno-deprecated-declarations",
+        "-Wno-c99-designator",
+        "-Wno-reorder-init-list",
+        "-Wno-deprecated-enum-enum-conversion",
+        "-mgeneral-regs-only",
+        "-I", str(ROOT / ".cache/xnu-work/osfmk"),
+    ])
+    if extra_flags:
+        cmd.extend(extra_flags)
+    res = subprocess.run(cmd, cwd=record["directory"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    log_path.write_text(res.stdout, encoding="utf-8")
+    if res.returncode != 0:
+        print(res.stdout[-4000:], file=sys.stderr)
+        raise SystemExit(f"{src_path.name} compile failed (rc={res.returncode})")
+
+
+# Compile NativeKeyStoreEvents.cpp with xnu-10063 VNODE_LOOKUP_NOFOLLOW compat
+aks_dir = ROOT / "build/apple-key-store-state"
+aks_dir.mkdir(parents=True, exist_ok=True)
+aks_src = ROOT / "drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp"
+aks_obj = aks_dir / "NativeKeyStoreEvents.o"
+compile_iokit_cpp(
+    aks_src,
+    aks_obj,
+    aks_dir / "compile.log",
+    extra_flags=["-DVNODE_LOOKUP_NOFOLLOW_ANY=VNODE_LOOKUP_NOFOLLOW"],
+)
+aks_archive = aks_dir / "libAppleKeyStoreState.a"
+aks_archive.unlink(missing_ok=True)
+run(["xcrun", "ar", "rcs", aks_archive, aks_obj])
+print(f"AppleKeyStoreState: -Werror build passed -> {aks_archive}")
 
 # 3. Audit all 358 vtable slots of NativeLegacyDisplay.o and emit 21H461 bindings
 obj = OUT / "NativeLegacyDisplay.o"
@@ -387,48 +444,14 @@ gop_late = ROOT / "build/native-gop-presenter/NativeGOPPresenter.late.o"
 stage_late_init(gop_obj, gop_late, "__GLOBAL__sub_I_NativeGOPPresenter.cpp")
 require(code_bytes(gop_obj.read_bytes()) == code_bytes(gop_late.read_bytes()), "NativeGOPPresenter __text altered by late staging")
 
-aks_obj = ROOT / "build/apple-key-store-state/NativeKeyStoreEvents.o"
-aks_late = ROOT / "build/apple-key-store-state/NativeKeyStoreEvents.late.o"
+aks_late = aks_dir / "NativeKeyStoreEvents.late.o"
 stage_late_init(aks_obj, aks_late, "__GLOBAL__sub_I_NativeKeyStoreEvents.cpp")
 require(code_bytes(aks_obj.read_bytes()) == code_bytes(aks_late.read_bytes()), "NativeKeyStoreEvents __text altered by late staging")
 
 # 5. Compile MT6896 Pjh110DisplayGlue.cpp using IOPlatformExpert.cpo.json
-recipe = ROOT / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"
-record = json.loads(recipe.read_text(encoding="utf-8").strip().rstrip(","))
 glue_src = DEVICE / "soc/mt6896/drivers/MtkDisplay/Pjh110DisplayGlue.cpp"
 glue_obj = OUT / "Pjh110DisplayGlue.o"
-cmd = []
-args = record["arguments"]
-i = 0
-while i < len(args):
-    val = args[i]
-    if val == record["file"]:
-        cmd.append(str(glue_src))
-    elif val == "-o":
-        cmd.extend(["-o", str(glue_obj)])
-        i += 1
-    elif val in ("-MF", "-MJ"):
-        i += 1
-    elif val == "-Xclang" and i + 1 < len(args) and args[i + 1].startswith("-W"):
-        i += 1
-    elif not val.startswith("-W") and val not in ("-MD", "-MP"):
-        cmd.append(val)
-    i += 1
-cmd.extend([
-    "-Wall", "-Wextra", "-Werror",
-    "-Wno-unused-parameter",
-    "-Wno-deprecated-declarations",
-    "-Wno-c99-designator",
-    "-Wno-reorder-init-list",
-    "-Wno-deprecated-enum-enum-conversion",
-    "-mgeneral-regs-only",
-    "-I", str(ROOT / ".cache/xnu-work/osfmk"),
-])
-res = subprocess.run(cmd, cwd=record["directory"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-(OUT / "glue-compile.log").write_text(res.stdout, encoding="utf-8")
-if res.returncode != 0:
-    print(res.stdout[-4000:], file=sys.stderr)
-    raise SystemExit(f"Pjh110DisplayGlue compile failed (rc={res.returncode})")
+compile_iokit_cpp(glue_src, glue_obj, OUT / "glue-compile.log")
 
 # 6. Archive into build/native-legacy-display/libNativeLegacyDisplay.late.a and write build-report.json
 archive = OUT / "libNativeLegacyDisplay.late.a"
