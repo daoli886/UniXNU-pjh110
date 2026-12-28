@@ -134,3 +134,6 @@ windows = [
 [root]
 # Native APFS OS volume UUID from 20H392 087-86698-044.dmg (SydneyUpdate20H392.D22D221OS)
 os_volume_uuid = "DADD93F8-DBBF-4B17-A1DF-0F11E64172F7"
+# Native APFS SystemOS cryptex volume UUID from 20H392 (owner cache carrier; without
+# this the kernel falls back to the iPadOS 17 UUID and dyld cannot find its cache).
+systemos_volume_uuid = "96096B28-B6DC-4BC7-9D3A-2632A0FE53F1"
