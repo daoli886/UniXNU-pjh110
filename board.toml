@@ -66,6 +66,7 @@ size_mib = 60
 loader = "firmware"
 title = "UniXNU - OPPO Reno11 (iOS 16.7.16)"
 kernel_args = [
+  "-v",
   "debug=0x14e",
   "-no_slto_panic",
   # SMP: mt6896-smp-8cpu-clusters.patch raises MAX_CPUS 4->8 and
