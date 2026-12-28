@@ -201,8 +201,11 @@ if missing:
     raise SystemExit(f"Unbound IOBlockStorageDevice symbols in NativeUfs.o: {missing}")
 
 bindings_asm = OUT / "iostorage-bindings.S"
+# Emit all 18 verified 21H461 IOBlockStorageDevice symbols so other in-kernel
+# IOBlockStorageDevice subclasses (such as component:RamBlock) share the same
+# bindings cleanly with zero duplicates or unresolved slots.
 bindings_asm.write_text(
-    "".join(f".globl {name}\n.set {name}, {possible[name]:#x}\n" for name in undefined),
+    "".join(f".globl {name}\n.set {name}, {possible[name]:#x}\n" for name in sorted(possible)),
     encoding="utf-8",
 )
 bindings_obj = OUT / "iostorage-bindings.o"
@@ -215,6 +218,6 @@ archive = OUT / "libShengUfs.a"
 archive.unlink(missing_ok=True)
 subprocess.run(["xcrun", "ar", "rcs", str(archive), str(destination), str(bindings_obj)], check=True)
 print(
-    f"MtkUfs: PASS 190 vtable slots ({overrides} overrides, {len(undefined)} IOStorageFamily bindings) -> "
+    f"MtkUfs: PASS 190 vtable slots ({overrides} overrides, {len(possible)} IOStorageFamily bindings) -> "
     f"{archive} ({archive.stat().st_size} bytes)"
 )

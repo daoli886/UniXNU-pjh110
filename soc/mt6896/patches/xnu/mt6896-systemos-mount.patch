@@ -2,11 +2,12 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index d9b30eb..268ccf0 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8170,6 +8170,100 @@ static const char * init_programs[] = {
+@@ -8170,6 +8170,169 @@ static const char * init_programs[] = {
   * 3		2		NA		/usr/appleinternal/sbin/launchd.development
   * 4		3		1		/sbin/launchd
   */
 +extern int mtk_systemos_device_path(char *out, size_t size);
++extern int mtk_data_device_path(char *out, size_t size);
 +extern uint64_t dyld_flags;
 +extern void commpage_update_dyld_flags(uint64_t);
 +extern void mt6896_pstore_putc(char c);
@@ -16,30 +17,60 @@ index d9b30eb..268ccf0 100644
 +extern volatile uint64_t mt6896_tlbi_flushes_Nto0;
 +extern volatile uint64_t mt6896_tlbi_lazy_skips;
 +extern volatile uint64_t mt6896_tlbi_timeouts;
++extern volatile uint32_t native_legacy_stage;
++extern volatile uint32_t native_legacy_swap_accepted_count;
++extern volatile uint32_t native_legacy_swap_rejected_count;
++extern volatile uint32_t native_legacy_transfer_calls;
++extern volatile uint32_t native_legacy_frame_count;
++extern volatile uint32_t native_legacy_client_calls;
++extern volatile uint32_t native_legacy_vsync_sent;
++extern volatile uint32_t native_aks_opens;
++extern volatile uint32_t native_aks_calls;
++
++static void
++mtk_pstore_puts(const char *s)
++{
++	while (s != NULL && *s != '\0') {
++		mt6896_pstore_putc(*s++);
++	}
++}
 +
 +static void
 +mtk_autoreset_thread(void *param, wait_result_t wr)
 +{
-+	static const char msg[] = "\n*** MT6896 AUTORESET: kernel alive 300s after launchd start\n";
-+	const char *p;
++	unsigned int reset_sec = 120U;
 +	(void)param;
 +	(void)wr;
-+	IOSleep(300000);
++	PE_parse_boot_argn("mtk-autoreset", &reset_sec, sizeof(reset_sec));
++	if (reset_sec == 0U) {
++		return;
++	}
++	IOSleep(reset_sec * 1000U);
 +	{
-+		char tbuf[160];
-+		int tn = snprintf(tbuf, sizeof(tbuf),
++		char tbuf[224];
++		snprintf(tbuf, sizeof(tbuf),
 +		    "\n*** MT6896 TLBI-BRIDGE: mask=0x%x 0toN=%llu Nto0=%llu lazy=%llu to=%llu\n",
 +		    (unsigned int)__atomic_load_n(&mt6896_tlbi_online_mask, __ATOMIC_RELAXED),
 +		    (unsigned long long)__atomic_load_n(&mt6896_tlbi_flushes_0toN, __ATOMIC_RELAXED),
 +		    (unsigned long long)__atomic_load_n(&mt6896_tlbi_flushes_Nto0, __ATOMIC_RELAXED),
 +		    (unsigned long long)__atomic_load_n(&mt6896_tlbi_lazy_skips, __ATOMIC_RELAXED),
 +		    (unsigned long long)__atomic_load_n(&mt6896_tlbi_timeouts, __ATOMIC_RELAXED));
-+		for (int ti = 0; ti < tn && ti < (int)sizeof(tbuf); ++ti) {
-+			mt6896_pstore_putc(tbuf[ti]);
-+		}
-+	}
-+	for (p = msg; *p != '\0'; ++p) {
-+		mt6896_pstore_putc(*p);
++		mtk_pstore_puts(tbuf);
++		snprintf(tbuf, sizeof(tbuf),
++		    "*** MT6896 DISPLAY: stage=%u swaps=%u rej=%u xfers=%u frames=%u clients=%u vsync=%u aks=%u/%u\n",
++		    (unsigned int)__atomic_load_n(&native_legacy_stage, __ATOMIC_RELAXED),
++		    (unsigned int)__atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_RELAXED),
++		    (unsigned int)__atomic_load_n(&native_legacy_swap_rejected_count, __ATOMIC_RELAXED),
++		    (unsigned int)__atomic_load_n(&native_legacy_transfer_calls, __ATOMIC_RELAXED),
++		    (unsigned int)__atomic_load_n(&native_legacy_frame_count, __ATOMIC_RELAXED),
++		    (unsigned int)__atomic_load_n(&native_legacy_client_calls, __ATOMIC_RELAXED),
++		    (unsigned int)__atomic_load_n(&native_legacy_vsync_sent, __ATOMIC_RELAXED),
++		    (unsigned int)__atomic_load_n(&native_aks_opens, __ATOMIC_RELAXED),
++		    (unsigned int)__atomic_load_n(&native_aks_calls, __ATOMIC_RELAXED));
++		mtk_pstore_puts(tbuf);
++		snprintf(tbuf, sizeof(tbuf),
++		    "*** MT6896 AUTORESET: kernel alive %us after launchd start\n", reset_sec);
++		mtk_pstore_puts(tbuf);
 +	}
 +	{
 +		register uint64_t x0 __asm__ ("x0") = 0x84000009ULL;
@@ -48,6 +79,44 @@ index d9b30eb..268ccf0 100644
 +	for (;;) {
 +		__asm__ volatile ("wfe");
 +	}
++}
++
++static int
++mtk_data_mount(proc_t p, user_addr_t scratch)
++{
++	char device_path[64] = {0};
++	user64_addr_t spec = scratch + 0x160;
++	uint8_t mount_data[0x150] = {0};
++	uint16_t mount_mode = 1;
++	uint32_t anonymous_owner = 99;
++	struct mount_args request = {
++		.type = scratch + 0x100,
++		.path = scratch + 0x120,
++		.flags = 0,
++		.data = scratch + 0x200,
++	};
++	int error = 0;
++	int32_t result = 0;
++
++	if (mtk_data_device_path(device_path, sizeof(device_path)) != 0) {
++		printf("mtk_data_mount: RamBlock Data volume not found\n");
++		return ENOENT;
++	}
++	memcpy(mount_data, &spec, sizeof(spec));
++	memcpy(mount_data + 16, &mount_mode, sizeof(mount_mode));
++	memcpy(mount_data + 0x144, &anonymous_owner, sizeof(anonymous_owner));
++	memcpy(mount_data + 0x148, &anonymous_owner, sizeof(anonymous_owner));
++	if ((error = copyout("apfs", request.type, 5)) != 0 ||
++	    (error = copyout("/private/var", request.path, 13)) != 0 ||
++	    (error = copyout(device_path, spec, strlen(device_path) + 1)) != 0 ||
++	    (error = copyout(mount_data, request.data, sizeof(mount_data))) != 0) {
++		printf("mtk_data_mount: copyout failed: %d\n", error);
++		return error;
++	}
++	error = mount(p, &request, &result);
++	printf("mtk_data_mount: %s at /private/var (read-write) -> error=%d result=%d\n",
++	    device_path, error, result);
++	return error;
 +}
 +
 +static int
@@ -103,7 +172,7 @@ index d9b30eb..268ccf0 100644
  void
  load_init_program(proc_t p)
  {
-@@ -8189,6 +8283,24 @@ load_init_program(proc_t p)
+@@ -8189,6 +8352,30 @@ load_init_program(proc_t p)
  	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
  	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
  #endif
@@ -112,13 +181,19 @@ index d9b30eb..268ccf0 100644
 +		if (systemos_error != 0) {
 +			printf("load_init_program: SystemOS mount failed: %d\n", systemos_error);
 +		} else {
++			int mtk_data_err = mtk_data_mount(p, (user_addr_t)scratch_addr);
++			if (mtk_data_err != 0) {
++				printf("load_init_program: RamBlock Data mount failed: %d\n", mtk_data_err);
++			}
 +			static int mtk_autoreset_armed;
-+			if (!mtk_autoreset_armed) {
++			unsigned int reset_sec = 120U;
++			PE_parse_boot_argn("mtk-autoreset", &reset_sec, sizeof(reset_sec));
++			if (!mtk_autoreset_armed && reset_sec > 0U) {
 +				thread_t mtk_thread = THREAD_NULL;
 +				if (kernel_thread_start(mtk_autoreset_thread, NULL, &mtk_thread) == KERN_SUCCESS) {
 +					mtk_autoreset_armed = 1;
 +					thread_deallocate(mtk_thread);
-+					printf("mtk_systemos_mount: 300s kernel autoreset heartbeat armed\n");
++					printf("mtk_systemos_mount: %us kernel autoreset heartbeat armed\n", reset_sec);
 +				} else {
 +					printf("mtk_systemos_mount: autoreset heartbeat start failed\n");
 +				}

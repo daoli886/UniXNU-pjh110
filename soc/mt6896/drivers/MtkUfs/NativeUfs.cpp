@@ -192,13 +192,10 @@ class NativeUfs : public IOService {
 	uintptr_t                 fMmio        = 0;
 	IOBufferMemoryDescriptor *fDescBuf     = nullptr;
 	IOBufferMemoryDescriptor *fDataBuf     = nullptr;
-	IOBufferMemoryDescriptor *fVerifyBuf   = nullptr;
 	uint8_t                  *fDescVa      = nullptr;
 	uint8_t                  *fDataVa      = nullptr;
-	uint8_t                  *fVerifyVa    = nullptr;
 	uint64_t                  fDescPa      = 0;
 	uint64_t                  fDataPa      = 0;
-	uint64_t                  fVerifyPa    = 0;
 	IOLock                   *fGate        = nullptr;
 #if defined(MTK_UFS_PUBLISH_BLOCK) && MTK_UFS_PUBLISH_BLOCK
 	MtkUfsBlock              *fBlockDev      = nullptr;
@@ -429,31 +426,26 @@ bool NativeUfs::adoptController()
 	                             static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
 	fDescBuf = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, bufOpts, kDescBufBytes, 4096U);
 	fDataBuf = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, bufOpts, kMaxXferBytes, 4096U);
-	fVerifyBuf = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, bufOpts, kMaxXferBytes, 4096U);
-	if (!fDescBuf || !fDataBuf || !fVerifyBuf) {
+	if (!fDescBuf || !fDataBuf) {
 		IOLog("MtkUfs: DMA buffer allocation failed\n");
 		return false;
 	}
 
-	IOByteCount descLen = 0, dataLen = 0, verifyLen = 0;
+	IOByteCount descLen = 0, dataLen = 0;
 	fDescPa = fDescBuf->getPhysicalSegment(0, &descLen);
 	fDataPa = fDataBuf->getPhysicalSegment(0, &dataLen);
-	fVerifyPa = fVerifyBuf->getPhysicalSegment(0, &verifyLen);
 	fDescVa = static_cast<uint8_t *>(fDescBuf->getBytesNoCopy());
 	fDataVa = static_cast<uint8_t *>(fDataBuf->getBytesNoCopy());
-	fVerifyVa = static_cast<uint8_t *>(fVerifyBuf->getBytesNoCopy());
 
-	IOLog("MtkUfs: DMA descPa=0x%llx (%lu B) dataPa=0x%llx (%lu B) verifyPa=0x%llx (%lu B)\n",
+	IOLog("MtkUfs: DMA descPa=0x%llx (%lu B) dataPa=0x%llx (%lu B)\n",
 	      static_cast<unsigned long long>(fDescPa), static_cast<unsigned long>(descLen),
-	      static_cast<unsigned long long>(fDataPa), static_cast<unsigned long>(dataLen),
-	      static_cast<unsigned long long>(fVerifyPa), static_cast<unsigned long>(verifyLen));
+	      static_cast<unsigned long long>(fDataPa), static_cast<unsigned long>(dataLen));
 
-	if (!fDescPa || !fDataPa || !fVerifyPa || descLen < kDescBufBytes ||
-	    dataLen < kMaxXferBytes || verifyLen < kMaxXferBytes) {
+	if (!fDescPa || !fDataPa || descLen < kDescBufBytes || dataLen < kMaxXferBytes) {
 		IOLog("MtkUfs: DMA buffers not contiguous\n");
 		return false;
 	}
-	if (!cap64 && ((fDescPa >> 32) != 0 || (fDataPa >> 32) != 0 || (fVerifyPa >> 32) != 0)) {
+	if (!cap64 && ((fDescPa >> 32) != 0 || (fDataPa >> 32) != 0)) {
 		IOLog("MtkUfs: ERROR controller 64AS=0 but DMA PA > 4 GiB\n");
 		return false;
 	}
@@ -461,9 +453,7 @@ bool NativeUfs::adoptController()
 	bzero(fDescVa, kDescBufBytes);
 	dcacheCleanInv(fDescVa, kDescBufBytes);
 	bzero(fDataVa, kMaxXferBytes);
-	bzero(fVerifyVa, kMaxXferBytes);
 	dcacheCleanInv(fDataVa, kMaxXferBytes);
-	dcacheCleanInv(fVerifyVa, kMaxXferBytes);
 
 	// Quiesce interrupts and replace UEFI UTRL/UTMRL cleanly without resetting the HS-G3 link.
 	write32(kRegIe, 0U);
@@ -777,59 +767,11 @@ IOReturn NativeUfs::readBlocks(uint64_t lba, uint64_t count, IOMemoryDescriptor 
 			__atomic_fetch_add(&native_ufs_read_errors, 1ULL, __ATOMIC_RELAXED);
 			break;
 		}
-		uint8_t scsi_verify = 0;
-		IOReturn vst = execScsiLocked(kMtkUfsMainLun, cdb, 10U, bytes, true,
-		                             &scsi_verify, fVerifyVa, fVerifyPa);
-		mtk_ufs_stage = 32;
-		if (vst != kIOReturnSuccess || memcmp(fDataVa, fVerifyVa, bytes) != 0) {
-			uint32_t diff = 0;
-			while (diff < bytes && fDataVa[diff] == fVerifyVa[diff]) {
-				++diff;
-			}
-			if (diff >= bytes) {
-				diff = 0;
-			}
-			IOLog("MtkUfs: DMA MISMATCH lba=%llu count=%u vst=0x%x diff=%u a=%02x%02x%02x%02x b=%02x%02x%02x%02x\n",
-			      static_cast<unsigned long long>(curLba), chunk,
-			      static_cast<unsigned int>(vst), diff,
-			      static_cast<unsigned int>(fDataVa[diff]),
-			      static_cast<unsigned int>(fDataVa[diff + 1]),
-			      static_cast<unsigned int>(fDataVa[diff + 2]),
-			      static_cast<unsigned int>(fDataVa[diff + 3]),
-			      static_cast<unsigned int>(fVerifyVa[diff]),
-			      static_cast<unsigned int>(fVerifyVa[diff + 1]),
-			      static_cast<unsigned int>(fVerifyVa[diff + 2]),
-			      static_cast<unsigned int>(fVerifyVa[diff + 3]));
-		}
 		mtk_ufs_stage = 33;
 		if (dst->writeBytes(doneBytes, fDataVa, bytes) != bytes) {
 			status = kIOReturnIOError;
 			__atomic_fetch_add(&native_ufs_read_errors, 1ULL, __ATOMIC_RELAXED);
 			break;
-		}
-		mtk_ufs_stage = 34;
-		IOByteCount rb = dst->readBytes(doneBytes, fVerifyVa, bytes);
-		dcacheCleanInv(fVerifyVa, bytes);
-		mtk_ufs_stage = 35;
-		if (rb != bytes || memcmp(fDataVa, fVerifyVa, bytes) != 0) {
-			uint32_t diff = 0;
-			while (diff < bytes && fDataVa[diff] == fVerifyVa[diff]) {
-				++diff;
-			}
-			if (diff >= bytes) {
-				diff = 0;
-			}
-			IOLog("MtkUfs: DST MISMATCH lba=%llu count=%u rb=%llu diff=%u a=%02x%02x%02x%02x b=%02x%02x%02x%02x\n",
-			      static_cast<unsigned long long>(curLba), chunk,
-			      static_cast<unsigned long long>(rb), diff,
-			      static_cast<unsigned int>(fDataVa[diff]),
-			      static_cast<unsigned int>(fDataVa[diff + 1]),
-			      static_cast<unsigned int>(fDataVa[diff + 2]),
-			      static_cast<unsigned int>(fDataVa[diff + 3]),
-			      static_cast<unsigned int>(fVerifyVa[diff]),
-			      static_cast<unsigned int>(fVerifyVa[diff + 1]),
-			      static_cast<unsigned int>(fVerifyVa[diff + 2]),
-			      static_cast<unsigned int>(fVerifyVa[diff + 3]));
 		}
 		__atomic_fetch_add(&native_ufs_read_ops, 1ULL, __ATOMIC_RELAXED);
 		doneBytes += bytes;
@@ -982,7 +924,6 @@ void NativeUfs::free()
 {
 	if (fDescBuf) { fDescBuf->release(); fDescBuf = nullptr; }
 	if (fDataBuf) { fDataBuf->release(); fDataBuf = nullptr; }
-	if (fVerifyBuf) { fVerifyBuf->release(); fVerifyBuf = nullptr; }
 	if (fMmioMap) { fMmioMap->release(); fMmioMap = nullptr; }
 	if (fMmioDesc) { fMmioDesc->release(); fMmioDesc = nullptr; }
 	if (fGate) { IOLockFree(fGate); fGate = nullptr; }
@@ -1025,4 +966,60 @@ extern "C" int mtk_systemos_device_path(char *out, size_t size)
 	if (properties != nullptr) { properties->release(); }
 	if (matching != nullptr) { matching->release(); }
 	return rc;
+}
+
+extern "C" int mtk_data_device_path(char *out, size_t size)
+{
+	if (out == nullptr || size < 8) {
+		return -1;
+	}
+	out[0] = '\0';
+
+	IOLog("MtkUfs: waiting for RamBlock Data volume\n");
+	for (unsigned attempt = 0; attempt < 150U; ++attempt) {
+		OSDictionary *matching = IOService::serviceMatching("IOMedia");
+		OSIterator *it = matching ? IOService::getMatchingServices(matching) : nullptr;
+		if (matching != nullptr) {
+			matching->release();
+		}
+		if (it != nullptr) {
+			while (OSObject *obj = it->getNextObject()) {
+				IOService *media = OSDynamicCast(IOService, obj);
+				if (media == nullptr) {
+					continue;
+				}
+				bool onRam = false;
+				unsigned depth = 0;
+				for (IOService *p = media; p != nullptr && depth++ < 64U; p = p->getProvider()) {
+					if (p->metaCast("NativeRamBlock") != nullptr) {
+						onRam = true;
+						break;
+					}
+				}
+				if (!onRam) {
+					continue;
+				}
+				OSString *bsd = OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey));
+				if (bsd == nullptr || bsd->getCStringNoCopy() == nullptr || bsd->getLength() == 0) {
+					continue;
+				}
+				const char *entryName = media->getName();
+				OSString *propName = OSDynamicCast(OSString, media->getProperty("Name"));
+				const char *volName = (propName && propName->getCStringNoCopy()) ? propName->getCStringNoCopy() : "";
+				bool isData = (entryName != nullptr && strcmp(entryName, "Data") == 0) ||
+				              (strcmp(volName, "Data") == 0);
+				if (isData) {
+					snprintf(out, size, "/dev/%s", bsd->getCStringNoCopy());
+					IOLog("MtkUfs: RamBlock Data volume ready at %s (name=%s)\n",
+					      out, entryName ? entryName : volName);
+					it->release();
+					return 0;
+				}
+			}
+			it->release();
+		}
+		IOSleep(100);
+	}
+	IOLog("MtkUfs: RamBlock Data volume did not appear within 15s\n");
+	return -1;
 }

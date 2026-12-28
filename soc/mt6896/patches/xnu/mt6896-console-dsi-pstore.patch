@@ -183,7 +183,7 @@ immediate -v verbose text console activation).
  
  #include <pexpert/pexpert.h>
  #include <sys/kdebug.h>
-@@ -1227,9 +1230,303 @@
+@@ -1227,9 +1230,321 @@
  	gc_ops.update_color(color, fore);
  }
  
@@ -199,6 +199,7 @@ immediate -v verbose text console activation).
 +static uint32_t mt6896_dsi_busy_skips = 0;
 +static uint64_t mt6896_last_present_ticks = 0;
 +static volatile uint32_t mt6896_dsi_lock = 0;
++static volatile uint32_t mt6896_console_paused = 0;
 +
 +enum {
 +	MTK_DISP0_MISC          = 0x00F0U,
@@ -456,6 +457,20 @@ immediate -v verbose text console activation).
 +
 +extern void mt6896_panic_putc(char c);
 +extern void mt6896_panic_flush(void);
++extern void mt6896_console_pause(void);
++extern void mt6896_dsi_present_external(bool force);
++
++void
++mt6896_console_pause(void)
++{
++	__atomic_store_n(&mt6896_console_paused, 1U, __ATOMIC_RELEASE);
++}
++
++void
++mt6896_dsi_present_external(bool force)
++{
++	mt6896_dsi_present(force);
++}
 +
 +void
 +mt6896_panic_putc(char c)
@@ -485,11 +500,14 @@ immediate -v verbose text console activation).
 +{
 +#if defined(__arm64__)
 +	mt6896_pstore_putc(c);
++	if (__atomic_load_n(&mt6896_console_paused, __ATOMIC_ACQUIRE) != 0U) {
++		return;
++	}
 +#endif
  	if (gc_initialized && gc_enabled) {
  		VCPUTC_LOCK_LOCK();
  		if (gc_enabled) {
-@@ -1241,6 +1538,13 @@
+@@ -1241,6 +1556,13 @@
  		abandon_preemption_disable_measurement();
  #endif /* SCHED_HYGIENE_DEBUG */
  		VCPUTC_LOCK_UNLOCK();
@@ -503,7 +521,7 @@ immediate -v verbose text console activation).
  	}
  }
  
-@@ -1263,15 +1567,15 @@
+@@ -1263,15 +1585,15 @@
     1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 2 };
  
  static uint32_t vc_colors[8][4] = {
@@ -527,7 +545,7 @@ immediate -v verbose text console activation).
  };
  
  static uint32_t vc_color_fore = 0;
-@@ -1723,7 +2027,7 @@
+@@ -1723,7 +2045,7 @@
  			break;
  		case 32:
  			for (col = 0; col < 8; col++) {
@@ -536,7 +554,7 @@ immediate -v verbose text console activation).
  			}
  			break;
  		}
-@@ -2895,6 +3199,13 @@
+@@ -2895,6 +3217,13 @@
  		} else {
  			vinfo = new_vinfo;
  		}
@@ -550,7 +568,7 @@ immediate -v verbose text console activation).
  
  		// If we changed the virtual address, remove the old mapping
  		if (newVideoVirt != 0) {
-@@ -2933,6 +3244,20 @@
+@@ -2933,6 +3262,20 @@
  	graphics_now = gc_graphics_boot && !gc_desire_text;
  	switch (op) {
  	case kPEGraphicsMode:
@@ -571,7 +589,7 @@ immediate -v verbose text console activation).
  		gc_graphics_boot = TRUE;
  		gc_desire_text = FALSE;
  		break;
-@@ -2969,6 +3294,11 @@
+@@ -2969,6 +3312,11 @@
  		gc_enable( !graphics_now );
  		gc_acquired = TRUE;
  		gc_desire_text = FALSE;

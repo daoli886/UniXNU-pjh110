@@ -8,9 +8,12 @@ mt6896-panic-log-dt.patch
 mt6896-wdt-disable.patch
 mt6896-smp-diag.patch
 mt6896-systemos-mount.patch
-mt6896-pid1-syscall-diag.patch
-mt6896-cs-diag.patch
-mt6896-vm-cs-diag.patch
+# Disabled after run 56 verified full 8-core smp=1 (TLBI-BRIDGE mask=0xff,
+# 0 MTK_CS_VIOL / 0 N4K mismatch / 0 CODE SIGNING rejects across 300 s):
+# remove verbose pid-1 syscall and code-signing diagnostic log spam.
+# mt6896-pid1-syscall-diag.patch
+# mt6896-cs-diag.patch
+# mt6896-vm-cs-diag.patch
 # Disabled after run 48 pinned the .19/.29 stall to synchronous completion in
 # MtkUfsBlock::doAsyncReadWrite: restore the upstream 1 MiB native4k chunk and
 # drop per-chunk N4K io/ret console logging.  MTK_CS_N4K start/done stays in

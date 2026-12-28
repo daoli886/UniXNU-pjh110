@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""Build libNativeLegacyDisplay.late.a for PJH110 (MT6896 / iPadOS 17.7.11 21H461).
+
+Compiles GopFramebuffer (NativeLegacyDisplay + NativeGOPPresenter),
+AppleKeyStoreState (NativeKeyStoreEvents), and MT6896 Pjh110DisplayGlue,
+stages late C++ initializers with llvm-objcopy, audits all 358 vtable slots of
+NativeLegacyDisplay, and binds IOMobileFramebufferLegacy / IOSurface / vsync
+symbols to verified iPadOS 17.7.11 (21H461) prelinked VAs.
+"""
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path.cwd()
+DEVICE = Path(os.environ.get("UNIXNU_DEVICE") or Path(__file__).resolve().parents[1])
+OUT = ROOT / "build/native-legacy-display"
+OUT.mkdir(parents=True, exist_ok=True)
+
+sys.path.insert(0, str(ROOT / "kits/XnuPrelink"))
+from native_prelink import macho
+
+sys.path.insert(0, str(ROOT / "scripts"))
+from kernel_target import ARCH, IOS_VERSION, TRIPLE
+
+if ARCH != "arm64" or IOS_VERSION.split(".")[0] != "17":
+    raise SystemExit("build-mt6896-display.py only supports arm64 iPadOS 17.7.11 (21H461)")
+
+# Verified iPadOS 17.7.11 (21H461) IOMobileGraphicsFamily + IOSurface VAs
+# (extracted and verified directly against PJH110 prelinked 21H461 kernel.macho).
+PURE_SLOTS = [211, 213, 245, 246, 306, 307, 337, 338, 345]
+OWNED_EXPLICIT = [0, 1, 7, 14, 84, 86, 87, 141, 155, 184, 188, 288, 290, 296, 301]
+
+IOMFB_LEGACY_21H461_FIXED = {
+    "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass": 0xFFFFFFF0057865CC,
+    "__ZN25IOMobileFramebufferLegacyD2Ev": 0xFFFFFFF005786618,
+    "__ZN25IOMobileFramebufferLegacy10gMetaClassE": 0xFFFFFFF006B35940,
+    "__ZTV25IOMobileFramebufferLegacy": 0xFFFFFFF005F38560,
+    "_native_legacy_surface_descriptor": 0xFFFFFFF004B9EAD0,
+    "_native_legacy_surface_width": 0xFFFFFFF004B9EBBC,
+    "_native_legacy_surface_height": 0xFFFFFFF004B9EBC4,
+    "_native_legacy_surface_stride": 0xFFFFFFF004B9EBD4,
+    "_native_legacy_surface_allocation": 0xFFFFFFF004B9EBFC,
+    "_native_legacy_surface_format": 0xFFFFFFF004B9EBAC,
+    "_native_legacy_surface_planes": 0xFFFFFFF004B9EBF4,
+    "_native_legacy_vsync_notify": 0xFFFFFFF005796720,
+    "_native_legacy_set_refresh_properties": 0xFFFFFFF00579EBB8,
+}
+
+IOMFB_LEGACY_21H461_SLOTS = {
+    0: 0xFFFFFFF005786644, 1: 0xFFFFFFF005786658, 7: 0xFFFFFFF005786664,
+    14: 0xFFFFFFF005787030, 21: 0xFFFFFFF005786E20, 44: 0xFFFFFFF005792404,
+    79: 0xFFFFFFF00578B0A8, 85: 0xFFFFFFF005787060, 86: 0xFFFFFFF0057872E8,
+    87: 0xFFFFFFF00578886C, 111: 0xFFFFFFF00578CB78, 141: 0xFFFFFFF005789080,
+    155: 0xFFFFFFF0057972B0, 168: 0xFFFFFFF00579FB24, 169: 0xFFFFFFF0057891D8,
+    170: 0xFFFFFFF00578C998, 171: 0xFFFFFFF00578CB00, 172: 0xFFFFFFF00578CB10,
+    173: 0xFFFFFFF00578CB90, 174: 0xFFFFFFF00578CBF8, 175: 0xFFFFFFF005792774,
+    176: 0xFFFFFFF00578D998, 177: 0xFFFFFFF00578E290, 178: 0xFFFFFFF00578F224,
+    179: 0xFFFFFFF005791FFC, 180: 0xFFFFFFF005798404, 181: 0xFFFFFFF005798538,
+    182: 0xFFFFFFF00579FB3C, 183: 0xFFFFFFF005797470, 184: 0xFFFFFFF00578CB20,
+    185: 0xFFFFFFF00579748C, 186: 0xFFFFFFF0057980E0, 187: 0xFFFFFFF00578CBB4,
+    188: 0xFFFFFFF005798184, 189: 0xFFFFFFF0057982BC, 190: 0xFFFFFFF0057974AC,
+    191: 0xFFFFFFF0057978B0, 192: 0xFFFFFFF005797D74, 193: 0xFFFFFFF005798014,
+    194: 0xFFFFFFF0057977C8, 195: 0xFFFFFFF005795BEC, 196: 0xFFFFFFF005795C08,
+    197: 0xFFFFFFF005795C24, 198: 0xFFFFFFF005795E00, 199: 0xFFFFFFF005795C60,
+    200: 0xFFFFFFF005795C44, 201: 0xFFFFFFF005795CB8, 202: 0xFFFFFFF005795C7C,
+    203: 0xFFFFFFF005795C9C, 204: 0xFFFFFFF005795D10, 205: 0xFFFFFFF005795D5C,
+    206: 0xFFFFFFF005795D78, 207: 0xFFFFFFF005795DE4, 208: 0xFFFFFFF005795E14,
+    209: 0xFFFFFFF0057960F0, 210: 0xFFFFFFF005794058, 212: 0xFFFFFFF00579FB50,
+    214: 0xFFFFFFF005796B7C, 215: 0xFFFFFFF005796D0C, 216: 0xFFFFFFF005796F0C,
+    217: 0xFFFFFFF0057893BC, 218: 0xFFFFFFF00578961C, 219: 0xFFFFFFF00578DDE4,
+    220: 0xFFFFFFF00579ED9C, 221: 0xFFFFFFF00579EDB4, 222: 0xFFFFFFF00579EDD0,
+    223: 0xFFFFFFF00579FB64, 224: 0xFFFFFFF00579FB98, 225: 0xFFFFFFF00579FBCC,
+    226: 0xFFFFFFF00579FC00, 227: 0xFFFFFFF00579EDEC, 228: 0xFFFFFFF00579EFB0,
+    229: 0xFFFFFFF0057973B8, 230: 0xFFFFFFF00579AE68, 231: 0xFFFFFFF00579A2A8,
+    232: 0xFFFFFFF00579A2FC, 233: 0xFFFFFFF005795CD8, 234: 0xFFFFFFF005795CF4,
+    235: 0xFFFFFFF00579A318, 236: 0xFFFFFFF00579A338, 237: 0xFFFFFFF00579A354,
+    238: 0xFFFFFFF00579A370, 239: 0xFFFFFFF00579A2C4, 240: 0xFFFFFFF00579A2E0,
+    241: 0xFFFFFFF00579FC28, 242: 0xFFFFFFF00578B390, 243: 0xFFFFFFF00578B450,
+    244: 0xFFFFFFF00579FC48, 247: 0xFFFFFFF00579FC5C, 248: 0xFFFFFFF00579FC74,
+    249: 0xFFFFFFF00579FC8C, 250: 0xFFFFFFF00579FCFC, 251: 0xFFFFFFF00579FD10,
+    252: 0xFFFFFFF00579FD24, 253: 0xFFFFFFF00579FD38, 254: 0xFFFFFFF00579FD54,
+    255: 0xFFFFFFF00579FD68, 256: 0xFFFFFFF00579FD80, 257: 0xFFFFFFF00579FD9C,
+    258: 0xFFFFFFF00579FDB8, 259: 0xFFFFFFF00579FDD0, 260: 0xFFFFFFF00579FDE8,
+    261: 0xFFFFFFF00579FDFC, 262: 0xFFFFFFF00579FE14, 263: 0xFFFFFFF00579FE2C,
+    264: 0xFFFFFFF005796A40, 265: 0xFFFFFFF0057969F8, 266: 0xFFFFFFF00579FE44,
+    267: 0xFFFFFFF00579FE60, 268: 0xFFFFFFF00579FE78, 269: 0xFFFFFFF00579FE90,
+    270: 0xFFFFFFF00579FEA8, 271: 0xFFFFFFF00579FECC, 272: 0xFFFFFFF00579FEDC,
+    273: 0xFFFFFFF00579FEF8, 274: 0xFFFFFFF00579FF08, 275: 0xFFFFFFF00579FF24,
+    276: 0xFFFFFFF00579FF40, 277: 0xFFFFFFF00579FF5C, 278: 0xFFFFFFF00579FF78,
+    279: 0xFFFFFFF00579FF94, 280: 0xFFFFFFF00579FFAC, 281: 0xFFFFFFF00579FFC4,
+    282: 0xFFFFFFF00579FFDC, 283: 0xFFFFFFF00579FFFC, 284: 0xFFFFFFF0057A001C,
+    285: 0xFFFFFFF0057A004C, 286: 0xFFFFFFF0057A007C, 287: 0xFFFFFFF00579FA18,
+    288: 0xFFFFFFF00579278C, 289: 0xFFFFFFF0057927A4, 290: 0xFFFFFFF005794030,
+    291: 0xFFFFFFF0057927C8, 292: 0xFFFFFFF0057927E0, 293: 0xFFFFFFF0057927B4,
+    294: 0xFFFFFFF0057A0090, 295: 0xFFFFFFF005795B88, 296: 0xFFFFFFF005795BB4,
+    297: 0xFFFFFFF005795BD0, 298: 0xFFFFFFF0057A00BC, 299: 0xFFFFFFF005793694,
+    300: 0xFFFFFFF00578D87C, 301: 0xFFFFFFF00579EA5C, 302: 0xFFFFFFF0057A00D0,
+    303: 0xFFFFFFF0057985E8, 304: 0xFFFFFFF0057A00E4, 305: 0xFFFFFFF005794040,
+    308: 0xFFFFFFF0057A00F4, 309: 0xFFFFFFF00579C5AC, 310: 0xFFFFFFF00579C9D8,
+    311: 0xFFFFFFF00579C6C0, 312: 0xFFFFFFF00579CF6C, 313: 0xFFFFFFF00579D228,
+    314: 0xFFFFFFF00579D584, 315: 0xFFFFFFF00579D85C, 316: 0xFFFFFFF00579EA44,
+    317: 0xFFFFFFF00579AF20, 318: 0xFFFFFFF00579AF40, 319: 0xFFFFFFF0057A0108,
+    320: 0xFFFFFFF0057A0124, 321: 0xFFFFFFF0057A0138, 322: 0xFFFFFFF005798AF4,
+    323: 0xFFFFFFF0057A014C, 324: 0xFFFFFFF0057A0164, 325: 0xFFFFFFF00579A13C,
+    326: 0xFFFFFFF0057A017C, 327: 0xFFFFFFF0057A0190, 328: 0xFFFFFFF0057A01B0,
+    329: 0xFFFFFFF0057A01C8, 330: 0xFFFFFFF0057A01E4, 331: 0xFFFFFFF0057A0200,
+    332: 0xFFFFFFF0057A0220, 333: 0xFFFFFFF00578CCA8, 334: 0xFFFFFFF00578B2E8,
+    335: 0xFFFFFFF00578D91C, 336: 0xFFFFFFF0057A023C, 339: 0xFFFFFFF00579E150,
+    340: 0xFFFFFFF005789698, 341: 0xFFFFFFF0057A0254, 342: 0xFFFFFFF0057A026C,
+    343: 0xFFFFFFF005796524, 344: 0xFFFFFFF005797224, 346: 0xFFFFFFF00578A428,
+    347: 0xFFFFFFF0057941F8, 348: 0xFFFFFFF0057942C0, 349: 0xFFFFFFF005794318,
+    350: 0xFFFFFFF0057A0288, 351: 0xFFFFFFF0057A029C, 352: 0xFFFFFFF0057A02AC,
+    353: 0xFFFFFFF0057A02BC, 354: 0xFFFFFFF0057970CC, 355: 0xFFFFFFF0057A02D4,
+    356: 0xFFFFFFF0057971F8, 357: 0xFFFFFFF00579720C,
+}
+
+
+def run(cmd, **kw):
+    return subprocess.check_output([str(x) for x in cmd], timeout=120, **kw)
+
+
+def require(cond, msg):
+    if not cond:
+        raise SystemExit(msg)
+
+
+def sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def find_llvm_objcopy() -> str:
+    direct = shutil.which("llvm-objcopy")
+    if direct:
+        return direct
+    for candidate in (
+        Path("/opt/homebrew/opt/llvm/bin/llvm-objcopy"),
+        Path("/usr/local/opt/llvm/bin/llvm-objcopy"),
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    prefix = run(["brew", "--prefix", "llvm"], text=True).strip()
+    tool = Path(prefix) / "bin/llvm-objcopy"
+    require(tool.is_file(), f"llvm-objcopy not found at {tool}")
+    return str(tool)
+
+
+def code_bytes(data: bytes) -> bytes:
+    info = macho(data)
+    sec = next(s for g in info["segments"] for s in g["sections"] if s["name"] == "__text")
+    return data[sec["fileoff"] : sec["fileoff"] + sec["size"]]
+
+
+# 1. Generate OriginalLegacyFramebufferABI.h (exact 358-slot iPadOS 17.7.11 class ABI)
+header = """// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Generated opaque ABI storage for IOMobileFramebufferLegacy (iPadOS 17.7.11 21H461).
+#pragma once
+#include <IOKit/IOService.h>
+#include <libkern/libkern.h>
+struct OriginalLegacySwapRequest;
+struct OriginalLegacyStateRequest {uint32_t skipRequested,requested,skipPowered,powered;uint8_t changed;uint8_t pad[11];};
+static constexpr unsigned kLegacyVsyncClients=5592;
+static constexpr unsigned kRequestRect0=17,kRequestRect1=81,kRequestMasks=792,kRequestOptions=804,kRequestDims=816,kRequestSurfaces=2624;
+#define NATIVE_LEGACY_LEAVES(LEAF) LEAF(211) LEAF(245) LEAF(246) LEAF(306) LEAF(307) LEAF(338) LEAF(345)
+class IOMobileFramebufferLegacy : public IOService {
+ OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
+ unsigned char originalPrivate[0x18a0-sizeof(IOService)];
+public:
+ void installBootDimensions(uint32_t width,uint32_t height) {
+  *reinterpret_cast<uint32_t *>(reinterpret_cast<unsigned char *>(this)+5808)=width;
+  *reinterpret_cast<uint32_t *>(reinterpret_cast<unsigned char *>(this)+5812)=height;
+ }
+ const OriginalLegacySwapRequest *pendingSwapRequest() const {
+  const OriginalLegacySwapRequest *request=nullptr;
+  memcpy(&request,reinterpret_cast<const unsigned char *>(this)+5480,sizeof(request));return request;
+ }
+ bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *request) {
+  auto self=reinterpret_cast<unsigned char *>(this);
+  auto bytes=reinterpret_cast<const unsigned char *>(request);
+  const void *current=nullptr,*head=nullptr,*tail=nullptr,*next=nullptr,*previous=nullptr;
+  memcpy(&current,self+5472,8);memcpy(&head,self+5480,8);memcpy(&tail,self+5488,8);
+  if(!request || current || head!=request)return false;
+  memcpy(&next,bytes+2960,8);memcpy(&previous,bytes+2968,8);
+  if(previous!=self+5480)return false;
+  if(next) {
+   const void *link=self+5480;
+   memcpy(const_cast<unsigned char *>(reinterpret_cast<const unsigned char *>(next))+2968,&link,8);
+  } else if(tail!=bytes+2960)return false;
+  memcpy(self+5472,&request,8);
+  if(next) {memcpy(self+5480,&next,8);}
+  else {const void *empty=nullptr,*emptyTail=self+5480;memcpy(self+5480,&empty,8);memcpy(self+5488,&emptyTail,8);}
+  return true;
+ }
+ void free() override;
+ bool init(OSDictionary *properties=nullptr) override;
+ IOReturn setProperties(OSObject *) override;
+ void systemWillShutdown(IOOptionBits) override;
+ IOService *probe(IOService *,SInt32 *) override;
+ bool start(IOService *) override;
+ void stop(IOService *) override;
+ IOWorkLoop *getWorkLoop() const override;
+ IOReturn newUserClient(task_t,void *,UInt32,IOUserClient **) override;
+ IOReturn setPowerState(unsigned long,IOService *) override;
+"""
+for idx in range(168, 358):
+    if idx == 184:
+        header += " virtual bool isMainDisplay();\n"
+    elif idx == 188:
+        header += " virtual IOReturn getDotPitch(uint32_t *);\n"
+    elif idx == 213:
+        header += " virtual IOReturn supportedFrameInfo(uint32_t,uint32_t *,char *,uint32_t *)=0;\n"
+    elif idx == 249:
+        header += " virtual void getDisplayDimensions(uint32_t *,uint32_t *);\n"
+    elif idx == 288:
+        header += " virtual bool startHardware();\n"
+    elif idx == 290:
+        header += " virtual void kickSwapQueue();\n"
+    elif idx == 295:
+        header += " virtual void completeCurrentSwap();\n"
+    elif idx == 296:
+        header += " virtual bool validateSwap(const OriginalLegacySwapRequest *);\n"
+    elif idx == 301:
+        header += " virtual bool getRefreshAttributes(uint64_t *,bool);\n"
+    elif idx == 337:
+        header += " virtual IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0;\n"
+    elif idx == 354:
+        header += " virtual int applyStateRequest(OriginalLegacyStateRequest *,bool);\n"
+    elif idx in PURE_SLOTS:
+        header += f" virtual __attribute__((noreturn)) void opaque{idx}()=0;\n"
+    else:
+        header += f' virtual __attribute__((deprecated("Unclassified ABI"))) void opaque{idx}();\n'
+header += '};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)==0x18a0,"Actual original instance extent");\n'
+(OUT / "OriginalLegacyFramebufferABI.h").write_text(header, encoding="utf-8")
+
+# 2. Build NativeLegacyDisplay, NativeGOPPresenter, and NativeKeyStoreEvents via upstream build-arm-driver.py
+print(run(["python3", ROOT / "scripts/build-arm-driver.py", "NativeLegacyDisplay"], text=True), end="")
+print(run(["python3", ROOT / "scripts/build-arm-driver.py", "NativeGOPPresenter"], text=True), end="")
+print(run(["python3", ROOT / "scripts/build-arm-driver.py", "NativeKeyStoreEvents"], text=True), end="")
+
+# 3. Audit all 358 vtable slots of NativeLegacyDisplay.o and emit 21H461 bindings
+obj = OUT / "NativeLegacyDisplay.o"
+raw = obj.read_bytes()
+image = macho(raw)
+symtab_pos = next(pos for cmd, pos, _ in image["commands"] if cmd == 2)
+sy, count, strings, _ = struct.unpack_from("<4I", raw, symtab_pos + 8)
+symbols = []
+for idx in range(count):
+    ix, kind, section, _, va = struct.unpack_from("<IBBHQ", raw, sy + idx * 16)
+    symbols.append((raw[strings + ix : raw.index(b"\0", strings + ix)].decode(), va, kind))
+
+vtable_va = next(va for name, va, _ in symbols if name == "__ZTV19NativeLegacyDisplay")
+relocations = {}
+for segment in image["segments"]:
+    for sec in segment["sections"]:
+        if sec["va"] <= vtable_va < sec["va"] + sec["size"]:
+            ro, rc = struct.unpack_from("<2I", raw, sec["command_offset"] + 56)
+            for idx in range(rc):
+                offset, bits = struct.unpack_from("<2I", raw, ro + idx * 8)
+                if (bits >> 27) & 1 and (bits >> 28) == 0 and ((bits >> 25) & 3) == 3:
+                    relocations[sec["va"] + offset] = symbols[bits & 0xFFFFFF][0]
+
+compiled = [relocations.get(vtable_va + 16 + i * 8) for i in range(358)]
+require(all(compiled) and (vtable_va + 16 + 358 * 8) not in relocations, "NativeLegacyDisplay must have exact 358 vtable slots")
+
+bindings = dict(IOMFB_LEGACY_21H461_FIXED)
+owned = []
+for idx, name in enumerate(compiled):
+    if name.startswith(("__ZN19NativeLegacyDisplay", "__ZNK19NativeLegacyDisplay")):
+        owned.append(idx)
+        require(idx in OWNED_EXPLICIT or idx in PURE_SLOTS, f"Unexpected NativeLegacyDisplay override at slot {idx}: {name}")
+    elif "25IOMobileFramebufferLegacy" in name:
+        require(idx not in PURE_SLOTS, f"Unresolved pure virtual at slot {idx}: {name}")
+        require(idx in IOMFB_LEGACY_21H461_SLOTS, f"Missing 21H461 VA for slot {idx}: {name}")
+        bindings[name] = IOMFB_LEGACY_21H461_SLOTS[idx]
+    else:
+        require(idx < 168, f"Unexpected non-Legacy symbol at slot {idx}: {name}")
+
+require(owned == sorted(OWNED_EXPLICIT + PURE_SLOTS), f"Unexpected owned slot list: {owned}")
+undefined_legacy = {name for name, _, kind in symbols if kind == 1 and "IOMobileFramebufferLegacy" in name}
+bound_legacy = {name for name in bindings if "IOMobileFramebufferLegacy" in name}
+missing_legacy = sorted(undefined_legacy - bound_legacy)
+require(not missing_legacy, f"Unbound IOMobileFramebufferLegacy symbols: {missing_legacy}")
+
+asm = OUT / "original-bindings.S"
+asm.write_text("".join(f".globl {name}\n.set {name}, {va:#x}\n" for name, va in sorted(bindings.items())), encoding="utf-8")
+sdk = run(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+bindings_obj = OUT / "original-bindings.o"
+run(["xcrun", "clang", "-target", TRIPLE, "-isysroot", sdk, "-c", asm, "-o", bindings_obj])
+
+# 4. Stage late C++ initializers with llvm-objcopy
+objcopy = find_llvm_objcopy()
+legacy_late = OUT / "NativeLegacyDisplay.late.o"
+run([objcopy, "--remove-section=__DATA,__mod_init_func", "--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp", obj, legacy_late])
+require(code_bytes(raw) == code_bytes(legacy_late.read_bytes()), "NativeLegacyDisplay __text altered by objcopy")
+
+gop_obj = ROOT / "build/native-gop-presenter/NativeGOPPresenter.o"
+gop_late = ROOT / "build/native-gop-presenter/NativeGOPPresenter.late.o"
+run([objcopy, "--remove-section=__DATA,__mod_init_func", "--globalize-symbol=__GLOBAL__sub_I_NativeGOPPresenter.cpp", gop_obj, gop_late])
+require(code_bytes(gop_obj.read_bytes()) == code_bytes(gop_late.read_bytes()), "NativeGOPPresenter __text altered by objcopy")
+
+aks_obj = ROOT / "build/apple-key-store-state/NativeKeyStoreEvents.o"
+aks_late = ROOT / "build/apple-key-store-state/NativeKeyStoreEvents.late.o"
+run([objcopy, "--remove-section=__DATA,__mod_init_func", "--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp", aks_obj, aks_late])
+require(code_bytes(aks_obj.read_bytes()) == code_bytes(aks_late.read_bytes()), "NativeKeyStoreEvents __text altered by objcopy")
+
+# 5. Compile MT6896 Pjh110DisplayGlue.cpp using IOPlatformExpert.cpo.json
+recipe = ROOT / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"
+record = json.loads(recipe.read_text(encoding="utf-8").strip().rstrip(","))
+glue_src = DEVICE / "soc/mt6896/drivers/MtkDisplay/Pjh110DisplayGlue.cpp"
+glue_obj = OUT / "Pjh110DisplayGlue.o"
+cmd = []
+args = record["arguments"]
+i = 0
+while i < len(args):
+    val = args[i]
+    if val == record["file"]:
+        cmd.append(str(glue_src))
+    elif val == "-o":
+        cmd.extend(["-o", str(glue_obj)])
+        i += 1
+    elif val in ("-MF", "-MJ"):
+        i += 1
+    elif val == "-Xclang" and i + 1 < len(args) and args[i + 1].startswith("-W"):
+        i += 1
+    elif not val.startswith("-W") and val not in ("-MD", "-MP"):
+        cmd.append(val)
+    i += 1
+cmd.extend([
+    "-Wall", "-Wextra", "-Werror",
+    "-Wno-unused-parameter",
+    "-Wno-deprecated-declarations",
+    "-Wno-c99-designator",
+    "-Wno-reorder-init-list",
+    "-Wno-deprecated-enum-enum-conversion",
+    "-mgeneral-regs-only",
+    "-I", str(ROOT / ".cache/xnu-work/osfmk"),
+])
+res = subprocess.run(cmd, cwd=record["directory"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+(OUT / "glue-compile.log").write_text(res.stdout, encoding="utf-8")
+if res.returncode != 0:
+    print(res.stdout[-4000:], file=sys.stderr)
+    raise SystemExit(f"Pjh110DisplayGlue compile failed (rc={res.returncode})")
+
+# 6. Archive into build/native-legacy-display/libNativeLegacyDisplay.late.a and write build-report.json
+archive = OUT / "libNativeLegacyDisplay.late.a"
+archive.unlink(missing_ok=True)
+run(["xcrun", "ar", "rcs", archive, legacy_late, bindings_obj, gop_late, aks_late, glue_obj])
+
+sources = [
+    ROOT / "drivers/GopFramebuffer/NativeLegacyDisplay.cpp",
+    ROOT / "drivers/GopFramebuffer/NativeGOPPresenter.cpp",
+    ROOT / "drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp",
+]
+report = {
+    "source_sha256": {str(p.relative_to(ROOT)): sha(p) for p in sources},
+    "glue_source_sha256": sha(glue_src),
+    "generated_abi_sha256": sha(OUT / "OriginalLegacyFramebufferABI.h"),
+    "archive_sha256": sha(archive),
+    "virtual_entries": 358,
+    "owned_entries": owned,
+    "binding_count": len(bindings),
+}
+(OUT / "build-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+print(
+    f"MtkDisplay: PASS 358 vtable slots ({len(owned)} overrides, {len(bindings)} 21H461 bindings) -> "
+    f"{archive} ({archive.stat().st_size} bytes)"
+)

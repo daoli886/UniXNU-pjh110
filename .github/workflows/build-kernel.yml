@@ -84,13 +84,21 @@ jobs:
           command -v unifdef >/dev/null || PKGS+=(unifdef)
           command -v mformat >/dev/null || PKGS+=(mtools)
           command -v zstd >/dev/null || PKGS+=(zstd)
+          if ! command -v llvm-objcopy >/dev/null && ! [ -x "$(brew --prefix llvm 2>/dev/null)/bin/llvm-objcopy" ]; then
+            PKGS+=(llvm)
+          fi
           if [ "${#PKGS[@]}" -gt 0 ]; then
             brew install "${PKGS[@]}"
           fi
           if ! command -v ipsw >/dev/null; then
             brew install --cask blacktop/tap/ipsw
           fi
-          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput mformat mcopy ipsw unifdef zstd; do
+          LLVM_BIN="$(brew --prefix llvm 2>/dev/null)/bin"
+          if [ -d "$LLVM_BIN" ]; then
+            export PATH="$LLVM_BIN:$PATH"
+            echo "$LLVM_BIN" >> "$GITHUB_PATH"
+          fi
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput mformat mcopy ipsw unifdef zstd llvm-objcopy; do
             command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 1; }
           done
 
@@ -136,7 +144,12 @@ jobs:
           SYSTEM=$(python3 UniXNU/unixnu ipsw fetch 'Cryptex1,SystemTrustCache' -D device | tail -n 1)
           test -f "$STATIC" && test -f "$SYSTEM"
           python3 UniXNU/scripts/bundle-ipsw-trust.py "$RUNNER_TEMP/pjh110-trust.bundle" "$STATIC" "$SYSTEM"
-          python3 UniXNU/unixnu build payload -D device --trust-cache "$RUNNER_TEMP/pjh110-trust.bundle"
+          python3 device/scripts/make-pjh110-data-seed.py "$RUNNER_TEMP/pjh110-data-seed.dbr" \
+            --unixnu UniXNU --size-mib 512 --build 21H461
+          python3 UniXNU/unixnu build payload -D device \
+            --trust-cache "$RUNNER_TEMP/pjh110-trust.bundle" \
+            --data-ramdisk "$RUNNER_TEMP/pjh110-data-seed.dbr" \
+            --unique-chip-id 504A483131303031
 
       - name: Collect build outputs
         if: always()

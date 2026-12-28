@@ -12,7 +12,16 @@ kit = "pjh110"
 page_size = 4096
 
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot"]
+include = [
+  "ArmDTPlatform",
+  "ArmCpu",
+  "SoftwareAES",
+  "RamBlock",
+  "GopFramebuffer",
+  "AppleKeyStoreState",
+  "XnuPrelink",
+  "DarwinBoot",
+]
 
 [kernel]
 defconfig = "pjh110_defconfig"
@@ -36,7 +45,12 @@ archives = [
   "build-mockfs-fixture.py",
   "build-libpthread-kernel.py",
   "device:scripts/build-mt6896-ufs.py",
+  "component:RamBlock",
+  "device:scripts/build-mt6896-display.py",
 ]
+
+[kernel.embedded_components]
+AppleKeyStoreState = "device:scripts/build-mt6896-display.py"
 
 [device_tree]
 source = "device:dts/pjh110.dts"
@@ -70,6 +84,24 @@ kernel_args = [
   # skip the sealed-root gate while IOFindBSDRoot still matches by volume UUID
   # (upstream piano/fuxi boards use the same trick).
   "rd=md0-ufs",
+  "mtk-autoreset=120",
+  "-apfs_shared_datavolume",
+  "disable-watchdogd=1",
+  "boot-payload-release=1",
+  "offline-mobile-graphics-load=1",
+  "offline-legacy-register=1",
+  "offline-legacy-phase=4",
+  "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=2",
+  "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-legacy-cpu-present=1",
+  "dpu-scanout=0",
+  "gop-hw-vblank=0",
+  "offline-key-events=1",
+  "aks=1",
+  "vsync=60",
 ]
 
 [payload.adt]
@@ -81,7 +113,8 @@ chip_id = "0x8011"
 # below it.
 owned_memory_size = "0x100000000"
 root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
-unique_chip_id = "00000001"
+packed_data_ramdisk = true
+unique_chip_id = "504A483131303031"
 
 [adt.defaults.u32]
 "kern.maxvnodes" = 32768
