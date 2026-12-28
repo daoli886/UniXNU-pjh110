@@ -33,7 +33,7 @@ if ARCH != "arm64" or IOS_VERSION.split(".")[0] != "17":
 # Verified iPadOS 17.7.11 (21H461) IOMobileGraphicsFamily + IOSurface VAs
 # (extracted and verified directly against PJH110 prelinked 21H461 kernel.macho).
 PURE_SLOTS = [211, 213, 245, 246, 306, 307, 337, 338, 345]
-OWNED_EXPLICIT = [0, 1, 7, 14, 84, 86, 87, 141, 155, 184, 188, 288, 290, 296, 301]
+OWNED_EXPLICIT = [0, 1, 7, 14, 44, 84, 86, 87, 141, 155, 184, 188, 288, 290, 296, 301]
 
 IOMFB_LEGACY_21H461_FIXED = {
     "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass": 0xFFFFFFF0057865CC,
@@ -410,11 +410,17 @@ compiled = [relocations.get(vtable_va + 16 + i * 8) for i in range(358)]
 require(all(compiled) and (vtable_va + 16 + 358 * 8) not in relocations, "NativeLegacyDisplay must have exact 358 vtable slots")
 
 bindings = dict(IOMFB_LEGACY_21H461_FIXED)
+undefined_legacy = {name for name, _, kind in symbols if kind == 1 and "IOMobileFramebufferLegacy" in name}
 owned = []
 for idx, name in enumerate(compiled):
     if name.startswith(("__ZN19NativeLegacyDisplay", "__ZNK19NativeLegacyDisplay")):
         owned.append(idx)
         require(idx in OWNED_EXPLICIT or idx in PURE_SLOTS, f"Unexpected NativeLegacyDisplay override at slot {idx}: {name}")
+        # Also bind super-calls (e.g. IOMobileFramebufferLegacy::start/stop/free/setProperties/...)
+        base_sym = name.replace("19NativeLegacyDisplay", "25IOMobileFramebufferLegacy", 1)
+        if base_sym in undefined_legacy:
+            require(idx in IOMFB_LEGACY_21H461_SLOTS, f"Missing 21H461 VA for super-call slot {idx}: {base_sym}")
+            bindings[base_sym] = IOMFB_LEGACY_21H461_SLOTS[idx]
     elif "25IOMobileFramebufferLegacy" in name:
         require(idx not in PURE_SLOTS, f"Unresolved pure virtual at slot {idx}: {name}")
         require(idx in IOMFB_LEGACY_21H461_SLOTS, f"Missing 21H461 VA for slot {idx}: {name}")
@@ -423,7 +429,6 @@ for idx, name in enumerate(compiled):
         require(idx < 168, f"Unexpected non-Legacy symbol at slot {idx}: {name}")
 
 require(owned == sorted(OWNED_EXPLICIT + PURE_SLOTS), f"Unexpected owned slot list: {owned}")
-undefined_legacy = {name for name, _, kind in symbols if kind == 1 and "IOMobileFramebufferLegacy" in name}
 bound_legacy = {name for name in bindings if "IOMobileFramebufferLegacy" in name}
 missing_legacy = sorted(undefined_legacy - bound_legacy)
 require(not missing_legacy, f"Unbound IOMobileFramebufferLegacy symbols: {missing_legacy}")
