@@ -8,7 +8,7 @@ immediate -v verbose text console activation).
 
 --- a/pexpert/arm/pe_serial.c
 +++ b/pexpert/arm/pe_serial.c
-@@ -740,6 +740,133 @@
+@@ -740,6 +740,134 @@
  	const char *str,
  	struct pe_serial_functions *fns);
  
@@ -57,10 +57,11 @@ immediate -v verbose text console activation).
 +		at -= MT6896_PSTORE_CAP;
 +	}
 +	z[MT6896_PSTORE_HDR + at] = c;
-+	__asm__ volatile ("dsb sy" ::: "memory");
 +	*start = ring_start;
 +	*size  = n + 1U;
-+	__asm__ volatile ("dsb sy" ::: "memory");
++	if (c == '\n') {
++		__asm__ volatile ("dsb st" ::: "memory");
++	}
 +
 +	__atomic_store_n(&mt6896_pstore_busy, 0U, __ATOMIC_RELEASE);
 +}

@@ -1,6 +1,6 @@
 --- a/pexpert/arm/pe_serial.c
 +++ b/pexpert/arm/pe_serial.c
-@@ -819,6 +819,14 @@
+@@ -820,6 +820,38 @@
  			volatile uint32_t *sig   = (volatile uint32_t *)(volatile void *)(z + 0);
  			volatile uint32_t *start = (volatile uint32_t *)(volatile void *)(z + 4);
  			volatile uint32_t *size  = (volatile uint32_t *)(volatile void *)(z + 8);
@@ -11,6 +11,30 @@
 +			if (wdt != NULL) {
 +				wdt[0] = (wdt[0] & 0xDDFFFFB0U) | 0x22000004U;
 +				__asm__ volatile ("dsb sy" ::: "memory");
++			}
++			/* Early MT6896 3-cluster CPUFreq max-OPP unlock (2.0/3.0/3.1 GHz)
++			 * before pmap/IOKit/UFS/APFS/dyld-cache hashing. */
++			unsigned int early_cf = 1U;
++			if (!PE_parse_boot_argn("mtk-cpufreq", &early_cf, sizeof(early_cf)) || early_cf != 0U) {
++				vm_offset_t cf = ml_io_map(0x00118000ULL, 0x8000U);
++				if (cf != 0) {
++					static const uint32_t dom_off[3] = { 0x3C10U, 0x3D30U, 0x3E50U };
++					uint32_t khz_mode = *(const volatile uint32_t *)(cf + 0x40CCU);
++					for (unsigned int d = 0; d < 3U; ++d) {
++						volatile uint32_t *r = (volatile uint32_t *)(cf + dom_off[d]);
++						uint32_t row0 = r[0];
++						uint32_t max_mhz = row0 & 0xFFFU;
++						if (row0 == UINT32_MAX || max_mhz == 0U) {
++							continue;
++						}
++						if ((r[0x84U / 4U] & 1U) == 0U || (r[0x8CU / 4U] & 3U) != 3U) {
++							r[0x84U / 4U] = 1U;
++							__asm__ volatile ("dsb sy" ::: "memory");
++						}
++						r[0x88U / 4U] = khz_mode ? (max_mhz * 1000U) : 0U;
++						__asm__ volatile ("dsb sy" ::: "memory");
++					}
++				}
 +			}
  			*start = 0U;
  			*size  = 0U;

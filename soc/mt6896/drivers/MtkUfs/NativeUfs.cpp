@@ -34,7 +34,8 @@ constexpr uint64_t kMtkUfsHcPhys   = 0x112B0000ULL;
 constexpr uint32_t kMtkUfsHcSize   = 0x3000U;
 constexpr uint8_t  kMtkUfsMainLun  = 2U; // PJH110 main GPT disk is LUN 2 (HPB)
 constexpr uint32_t kBlockBytes     = 4096U;
-constexpr uint32_t kMaxXferBytes   = 256U * 1024U; // 1 PRDT entry (64 x 4 KiB)
+constexpr uint32_t kPrdtMaxBytes   = 256U * 1024U;  // UFSHCI PRDT max data byte count (256 KiB)
+constexpr uint32_t kMaxXferBytes   = 1024U * 1024U; // 4 PRDT entries (256 x 4 KiB = 1 MiB)
 constexpr uint32_t kDescBufBytes   = 16384U;
 
 // SystemOS window placed in the unused tail of the 40 GiB iOS-OS GPT partition
@@ -325,6 +326,8 @@ bool MtkUfsBlock::configure(NativeUfs *controller, uint64_t blockOffset, uint64_
 		setProperty(kIOPropertyDeviceCharacteristicsKey, chars);
 		chars->release();
 	}
+	setProperty("IOMaximumByteCountRead", static_cast<unsigned long long>(kMaxXferBytes), 64);
+	setProperty("IOMaximumBlockCountRead", static_cast<unsigned long long>(kMaxXferBytes / kBlockBytes), 64);
 	return fOnline;
 }
 
@@ -522,14 +525,21 @@ IOReturn NativeUfs::execScsiLocked(uint8_t lun, const uint8_t *cdb, uint32_t cdb
 	putBe32(ucd + 12, dataLen);
 	memcpy(ucd + 16, cdb, cdbLen);
 
-	// Build single PRDT entry (16 bytes at ucd + 0x100) when dataLen > 0
+	// Build PRDT entries (up to 4 x 256 KiB = 1 MiB at ucd + 0x100) when dataLen > 0
 	uint32_t prdtCount = 0U;
 	if (dataLen > 0U) {
-		prdt[0] = static_cast<uint32_t>(xferPa);
-		prdt[1] = static_cast<uint32_t>(xferPa >> 32);
-		prdt[2] = 0U;
-		prdt[3] = dataLen - 1U;
-		prdtCount = 1U;
+		uint32_t rem = dataLen;
+		uint64_t pa  = xferPa;
+		while (rem > 0U) {
+			uint32_t seg = (rem > kPrdtMaxBytes) ? kPrdtMaxBytes : rem;
+			prdt[prdtCount * 4U + 0U] = static_cast<uint32_t>(pa);
+			prdt[prdtCount * 4U + 1U] = static_cast<uint32_t>(pa >> 32);
+			prdt[prdtCount * 4U + 2U] = 0U;
+			prdt[prdtCount * 4U + 3U] = seg - 1U;
+			++prdtCount;
+			pa  += seg;
+			rem -= seg;
+		}
 	}
 
 	// Build UTP Transfer Request Descriptor (slot 0, 32 bytes)
@@ -573,10 +583,11 @@ IOReturn NativeUfs::execScsiLocked(uint8_t lun, const uint8_t *cdb, uint32_t cdb
 			enable_preemption();
 			return kIOReturnTimeout;
 		}
-		if (spins < 128U) {
+		if (spins < 2048U) {
 			++spins;
+			__asm__ volatile ("yield" ::: "memory");
 		} else {
-			IODelay(5);
+			IODelay(2);
 		}
 	}
 
@@ -749,7 +760,7 @@ IOReturn NativeUfs::readBlocks(uint64_t lba, uint64_t count, IOMemoryDescriptor 
 	 * CPU, so no core can retain a stale clean line of the data buffer. */
 	disable_preemption();
 	while (remain > 0ULL) {
-		uint32_t maxBlks = kMaxXferBytes / fBlockSize; // 64 blocks = 256 KiB
+		uint32_t maxBlks = kMaxXferBytes / fBlockSize; // 256 blocks = 1 MiB
 		uint32_t chunk   = (remain > maxBlks) ? maxBlks : static_cast<uint32_t>(remain);
 		uint32_t bytes   = chunk * fBlockSize;
 

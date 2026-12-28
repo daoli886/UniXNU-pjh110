@@ -238,7 +238,7 @@ mt6896_cpufreq_boost(void)
 		      dom, khzMode, want, rb, table[count - 1U], table[0]);
 	}
 
-	IODelay(25000);
+	IODelay(2000);
 	OSSafeReleaseNULL(map);
 	OSSafeReleaseNULL(mem);
 	mt6896_sample_armpll("after");

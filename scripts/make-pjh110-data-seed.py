@@ -207,13 +207,16 @@ def main() -> None:
                     MCForceShowCloudConfigurationUI=False,
                 ),
             )
-            write_plist(
-                mount, "mobile", "com.apple.migration",
-                dict(
-                    LastSystemVersion=args.build,
-                    DMUserDataDisposition=dict(SyntheticDidUpgrade=False, buildVersion=args.build),
-                ),
-            )
+            for home in ("mobile", "root"):
+                write_plist(
+                    mount, home, "com.apple.migration",
+                    dict(
+                        LastBuildVersion=args.build,
+                        LastProductVersion="17.7.11",
+                        LastSystemVersion="17.7.11",
+                        DMUserDataDisposition=dict(SyntheticDidUpgrade=False, buildVersion=args.build),
+                    ),
+                )
             for home in ("root", "mobile"):
                 for pref in ("backboardd", ".GlobalPreferences"):
                     write_plist(
