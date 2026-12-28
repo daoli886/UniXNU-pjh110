@@ -190,7 +190,7 @@ void buttonsThread(void *, wait_result_t)
     for (;;) {
         uint32_t raw = 0;
         if (pjh110_buttons_sample_internal(&raw) == 0) {
-            pjh110_input_stats[4]++;
+            __atomic_add_fetch(&pjh110_input_stats[4], 1U, __ATOMIC_RELAXED);
             if (raw == raw_prev) {
                 if (changes < 1000U) changes++;
                 if (changes >= 3U && stable != raw) {
@@ -617,7 +617,7 @@ extern "C" void native_hid_input_observed(unsigned event, int result)
 
 extern "C" void native_hid_live_checkpoint(IOService *)
 {
-    pjh110_input_stats[7]++;
+    __atomic_add_fetch(&pjh110_input_stats[7], 1U, __ATOMIC_RELAXED);
 }
 
 extern "C" bool native_hid_input_requested(void)
