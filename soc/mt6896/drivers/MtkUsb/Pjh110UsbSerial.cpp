@@ -65,7 +65,6 @@ constexpr uint32_t kPollLv1Mask    = (1U << 5) | (1U << 4) | (1U << 1) | (1U << 
 
 // MTU3 MAC registers
 constexpr uint32_t U3D_LV1ISR                 = 0x0000U;
-constexpr uint32_t U3D_LV1IER                 = 0x0004U;
 constexpr uint32_t U3D_LV1IESR                = 0x0008U;
 constexpr uint32_t U3D_LV1IECR                = 0x000CU;
 constexpr uint32_t U3D_EPISR                  = 0x0080U;
@@ -90,7 +89,6 @@ constexpr uint32_t U3D_TXQSAR1                = 0x0514U;
 constexpr uint32_t U3D_TXQCPR1                = 0x0518U;
 constexpr uint32_t U3D_RXQCSR1                = 0x0610U;
 constexpr uint32_t U3D_RXQSAR1                = 0x0614U;
-constexpr uint32_t U3D_RXQCPR1                = 0x0618U;
 constexpr uint32_t U3D_QISAR0                 = 0x0700U;
 constexpr uint32_t U3D_QIESR0                 = 0x0708U;
 constexpr uint32_t U3D_TQERRIR0               = 0x0780U;
@@ -99,7 +97,6 @@ constexpr uint32_t U3D_RQERRIR0               = 0x07C0U;
 constexpr uint32_t U3D_DEVICE_CONF            = 0x0800U;
 constexpr uint32_t U3D_DEV_LINK_INTR_ENABLE   = 0x0850U;
 constexpr uint32_t U3D_DEV_LINK_INTR          = 0x0854U;
-constexpr uint32_t U3D_CAP_EP0FFSZ            = 0x0C04U;
 constexpr uint32_t U3D_CAP_EPNTXFFSZ          = 0x0C08U;
 constexpr uint32_t U3D_CAP_EPNRXFFSZ          = 0x0C0CU;
 constexpr uint32_t U3D_CAP_EPINFO             = 0x0C10U;
@@ -118,7 +115,6 @@ constexpr uint32_t U3D_TXQCPR(unsigned n)  { return U3D_TXQCPR1 + (n - 1U) * 0x1
 constexpr uint32_t U3D_RXQHIAR(unsigned n) { return U3D_RXQHIAR1 + (n - 1U) * 4U; }
 constexpr uint32_t U3D_RXQCSR(unsigned n)  { return U3D_RXQCSR1 + (n - 1U) * 0x10U; }
 constexpr uint32_t U3D_RXQSAR(unsigned n)  { return U3D_RXQSAR1 + (n - 1U) * 0x10U; }
-constexpr uint32_t U3D_RXQCPR(unsigned n)  { return U3D_RXQCPR1 + (n - 1U) * 0x10U; }
 
 // IPPC registers
 constexpr uint32_t IPPC_PW_CTRL2        = 0x08U;
