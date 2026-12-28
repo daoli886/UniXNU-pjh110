@@ -4,7 +4,7 @@ schema_version = 2
 name = "pjh110"
 soc = "MT6896"
 soc_source = "mt6896"
-os_profile = "ipados-17.7.11-21H461"
+os_profile = "ios-16.7.16-20H392"
 description = "OPPO Reno11 5G (PJH110, MediaTek MT6896 / Dimensity 8200) UniXNU bring-up"
 kit = "pjh110"
 
@@ -31,7 +31,7 @@ defconfig = "pjh110_defconfig"
 config_fragments = [
   "arch:configs/common.config",
   "soc:configs/mt6896.config",
-  "os:configs/ipados.config",
+  "os:configs/ios.config",
 ]
 patch_series = [
   "arch:patches/xnu/series",
@@ -64,7 +64,7 @@ include_dirs = ["soc:dts"]
 volume = "PJH110ESP"
 size_mib = 60
 loader = "firmware"
-title = "UniXNU - OPPO Reno11 (PJH110)"
+title = "UniXNU - OPPO Reno11 (iOS 16.7.16)"
 kernel_args = [
   "debug=0x14e",
   "-no_slto_panic",
@@ -85,6 +85,7 @@ kernel_args = [
   # skip the sealed-root gate while IOFindBSDRoot still matches by volume UUID
   # (upstream piano/fuxi boards use the same trick).
   "rd=md0-ufs",
+  "ignition_level=1",
   "mtk-autoreset=300",
   "-apfs_shared_datavolume",
   "disable-watchdogd=1",
@@ -93,7 +94,7 @@ kernel_args = [
   "offline-legacy-register=1",
   "offline-legacy-phase=4",
   "offline-legacy-gop=1",
-  "offline-legacy-unit-scale=2",
+  "offline-legacy-unit-scale=3",
   "offline-legacy-pm=1",
   "offline-legacy-validate=1",
   "offline-legacy-transfer=1",
@@ -110,14 +111,11 @@ kernel_args = [
 ]
 
 [payload.adt]
-chip_id = "0x8011"
-# 4 GiB XNU window (matching iPad7,1's 4 GiB): the old 1 GiB window filled
-# during native4k dyld-cache hashing around dyld_shared_cache_arm64.29 and
-# caused vm_kern/IOMemoryDescriptor panics or a stall. The window is allocated
-# from the 9 GiB conventional run above 4 GiB; framebuffer at 0xFE1A0000 stays
-# below it.
+chip_id = "0x8015"
+# 4 GiB XNU window: allocated from the 9 GiB conventional run above 4 GiB;
+# framebuffer at 0xFE1A0000 stays below it.
 owned_memory_size = "0x100000000"
-root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
+root_match_volume_uuid = "DADD93F8-DBBF-4B17-A1DF-0F11E64172F7"
 packed_data_ramdisk = true
 unique_chip_id = "504A483131303031"
 

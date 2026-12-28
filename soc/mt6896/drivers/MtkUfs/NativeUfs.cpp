@@ -39,17 +39,17 @@ constexpr uint32_t kMaxXferBytes   = 1024U * 1024U; // 4 PRDT entries (256 x 4 K
 constexpr uint32_t kDescBufBytes   = 16384U;
 
 // SystemOS window placed in the unused tail of the 40 GiB iOS-OS GPT partition
-// (LBA 51990528..62476279 on LUN 2). The root APFS container occupies the first
-// 6,077,546,496 bytes (1,483,776 x 4 KiB blocks); the SystemOS APFS image is
-// wrapped in its own 4096-byte-sector GPT at window block 0..806663:
+// (LBA 51990528..62476279 on LUN 2). The 20H392 root APFS container occupies
+// the first 5,635,047,424 bytes (1,375,744 x 4 KiB blocks); the 20H392 SystemOS
+// APFS image is wrapped in its own 4096-byte-sector GPT at window block 0..669959:
 //   0..255       MBR + primary GPT (1 MiB)
-//   256..806655  Apple_APFS "SystemOS" partition (3,303,014,400 B)
-//   806656..806663 backup GPT entries/header
+//   256..669951  Apple_APFS "SystemOS" partition (2,743,074,816 B)
+//   669952..669959 backup GPT entries/header
 constexpr uint64_t kIosOsPartStartLba    = 51990528ULL;
-constexpr uint64_t kRootApfsBlocks       = 1483776ULL;
-constexpr uint64_t kSystemOsWindowStart  = kIosOsPartStartLba + kRootApfsBlocks; // 53474304
-constexpr uint64_t kSystemOsWindowBlocks = 806664ULL;
-constexpr const char *kSystemOsVolumeUuid = "8846FE78-2910-4297-AF97-D59BB6F8FC16";
+constexpr uint64_t kRootApfsBlocks       = 1375744ULL;
+constexpr uint64_t kSystemOsWindowStart  = kIosOsPartStartLba + kRootApfsBlocks; // 53366272
+constexpr uint64_t kSystemOsWindowBlocks = 669960ULL;
+constexpr const char *kSystemOsVolumeUuid = "96096B28-B6DC-4BC7-9D3A-2632A0FE53F1";
 
 // UFSHCI MMIO offsets
 constexpr uint32_t kRegCap       = 0x00U;

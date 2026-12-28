@@ -3,7 +3,7 @@ schema_version = 1
 [device]
 name = "pjh110"
 soc = "MT6896"
-os_profile = "ipados-17.7.11-21H461"
+os_profile = "ios-16.7.16-20H392"
 summary = "OPPO Reno11 5G (PJH110, MediaTek MT6896 / Dimensity 8200, ARMv8.2-A without PAC): UEFI display, 3-key input, USB CDC-ACM serial, UniXNU/DarwinBoot XNU handoff, and native MT6896 UFS 3.1 through IOBlockStorageDevice/IOGUIDPartitionScheme (238 GiB LUN 2, 85-partition GPT) verified on device; root filesystem mount and userspace are next."
 
 [[area]]

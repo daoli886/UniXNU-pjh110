@@ -1,4 +1,4 @@
-name: Build PJH110 UniXNU Kernel (iPadOS 17.7.11)
+name: Build PJH110 UniXNU Kernel (iOS 16.7.16 APFS)
 
 on:
   workflow_dispatch:
@@ -108,11 +108,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            UniXNU/out/pjh110/ipados-17.7.11-21H461/pjh110/tree/build/xnu
-            UniXNU/out/pjh110/ipados-17.7.11-21H461/pjh110/tree/.cache/fakeroot
-            UniXNU/out/pjh110/ipados-17.7.11-21H461/pjh110/kernel
-          key: unixnu-xnu-obj-${{ inputs.runner || 'macos-15-intel' }}-${{ hashFiles('device/configs/**', 'device/patches/**', 'device/soc/**/patches/**', 'device/soc/**/configs/**') }}
+            UniXNU/out/pjh110/ios-16.7.16-20H392/pjh110/tree/build/xnu
+            UniXNU/out/pjh110/ios-16.7.16-20H392/pjh110/tree/.cache/fakeroot
+            UniXNU/out/pjh110/ios-16.7.16-20H392/pjh110/kernel
+          key: unixnu-xnu-ios16-obj-${{ inputs.runner || 'macos-15-intel' }}-${{ hashFiles('device/configs/**', 'device/patches/**', 'device/soc/**/patches/**', 'device/soc/**/configs/**', 'device/os-profiles/**') }}
           restore-keys: |
+            unixnu-xnu-ios16-obj-${{ inputs.runner || 'macos-15-intel' }}-
             unixnu-xnu-obj-${{ inputs.runner || 'macos-15-intel' }}-
 
       - name: Configure and fetch UniXNU sources
@@ -130,14 +131,14 @@ jobs:
       - name: Build payload (ADT + TrustCache)
         if: ${{ inputs.build_payload != false }}
         run: |
-          # Extract the two original 21H461 trust caches from the IPSW (cached
-          # under UniXNU/out/ipsw) and bundle them for DarwinBoot/AMFI.
-          STATIC=$(python3 UniXNU/unixnu ipsw fetch StaticTrustCache -D device | tail -n 1)
-          SYSTEM=$(python3 UniXNU/unixnu ipsw fetch 'Cryptex1,SystemTrustCache' -D device | tail -n 1)
-          test -f "$STATIC" && test -f "$SYSTEM"
-          python3 UniXNU/scripts/bundle-ipsw-trust.py "$RUNNER_TEMP/pjh110-trust.bundle" "$STATIC" "$SYSTEM"
+          # Fetch the two original 20H392 (iOS 16.7.16 iPhone10,3) trust caches via
+          # HTTP Range and bundle them for DarwinBoot/AMFI.
+          python3 device/scripts/fetch-20h392-trustcaches.py \
+            --unixnu UniXNU \
+            --cache-dir UniXNU/out/ipsw/20H392 \
+            --output "$RUNNER_TEMP/pjh110-trust.bundle"
           python3 device/scripts/make-pjh110-data-seed.py "$RUNNER_TEMP/pjh110-data-seed.dbr" \
-            --unixnu UniXNU --size-mib 512 --build 21H461
+            --unixnu UniXNU --size-mib 512 --build 20H392 --version 16.7.16
           python3 UniXNU/unixnu build payload -D device \
             --trust-cache "$RUNNER_TEMP/pjh110-trust.bundle" \
             --data-ramdisk "$RUNNER_TEMP/pjh110-data-seed.dbr" \
@@ -182,7 +183,7 @@ PY
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pjh110-ipados17-kernel-${{ github.run_number }}
+          name: pjh110-ios16-kernel-${{ github.run_number }}
           path: artifacts/
           retention-days: 14
           if-no-files-found: warn
