@@ -10,6 +10,7 @@ mt6896-systemos-mount.patch
 mt6896-pid1-syscall-diag.patch
 mt6896-cs-diag.patch
 mt6896-vm-cs-diag.patch
+mt6896-native4k-io-diag.patch
 # Disabled: polled EP0 USB timed out after enumeration on multi-core root-wait;
 # keep kernel idle clean and use DSI console + Skyward pstore instead.
 # mt6896-usb-ep0-log.patch

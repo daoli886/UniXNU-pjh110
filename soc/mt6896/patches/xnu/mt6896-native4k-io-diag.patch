@@ -1,0 +1,27 @@
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index 03efb02..ab12aaf 100755
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -5773,7 +5773,7 @@ extern uint64_t mach_absolute_time(void);
+  */
+ /* One read covers 64 original blocks. Files above 32 MiB (the 3 GB dyld shared cache, read whole by launchd at every boot) are read
+  * uncached: through the page cache they left almost no free memory when the first daemons started. */
+-#define CS_NATIVE4K_CHUNK       (1024 * 1024)
++#define CS_NATIVE4K_CHUNK       (256 * 1024)
+ #define CS_NATIVE4K_UNCACHED    (32 * 1024 * 1024)
+ 
+ __attribute__((noinline))
+@@ -5848,10 +5848,13 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+ 			error = EOVERFLOW;
+ 			goto out;
+ 		}
++		printf("N4K io 0x%llx len=0x%llx\n", (unsigned long long)chunk,
++		    (unsigned long long)chunk_length);
+ 		const uint64_t read_start = mach_absolute_time();
+ 		error = vn_rdwr(UIO_READ, vp, (caddr_t)buffer, (int)chunk_length, position,
+ 		    UIO_SYSSPACE, ioflags, vfs_context_ucred(vfs_context_current()),
+ 		    &resid, current_proc());
++		printf("N4K ret 0x%llx e=%d r=%d\n", (unsigned long long)chunk, error, resid);
+ 		const uint64_t hash_start = mach_absolute_time();
+ 		os_atomic_add(&cs_native4k_read_ticks, hash_start - read_start, relaxed);
+ 		os_atomic_add(&cs_native4k_bytes, (uint64_t)chunk_length, relaxed);
