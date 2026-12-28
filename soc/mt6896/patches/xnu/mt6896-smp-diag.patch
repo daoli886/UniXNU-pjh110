@@ -136,15 +136,15 @@
  	kperf_on_cpu(self, continuation, NULL);
 --- a/pexpert/arm/pe_serial.c
 +++ b/pexpert/arm/pe_serial.c
-@@ -752,6 +752,7 @@
- static bool mt6896_pstore_reset_done = false;
+@@ -753,6 +753,7 @@
  
  extern void mt6896_pstore_putc(char c);
+ extern void pjh110_usb_console_putc(uint8_t c);
 +volatile uint32_t *mt6896_wdt_regs = NULL;
  
  static void
  mt6896_pstore_write_byte(uint8_t c)
-@@ -760,8 +761,14 @@
+@@ -761,8 +762,14 @@
  	if (z == NULL) {
  		return;
  	}
@@ -161,7 +161,7 @@
  	}
  
  	volatile uint32_t *sig   = (volatile uint32_t *)(volatile void *)(z + 0);
-@@ -824,6 +831,7 @@
+@@ -826,6 +833,7 @@
  			 * Exact register sequence from verified LK watchdog.c. */
  			volatile uint32_t *wdt = (volatile uint32_t *)ml_io_map(0x1C007000ULL, 0x1000U);
  			if (wdt != NULL) {
