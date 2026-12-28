@@ -136,6 +136,7 @@ volatile uint32_t native_ufs_hce          = 0;
 volatile uint64_t native_ufs_total_blocks = 0;
 volatile uint64_t native_ufs_read_ops     = 0;
 volatile uint64_t native_ufs_read_errors  = 0;
+volatile uint32_t mtk_ufs_stage           = 0;
 }
 
 class NativeUfs;
@@ -266,10 +267,14 @@ void NativeUfs::workerLoop()
 		IOLockUnlock(fQueueLock);
 
 		uint64_t actual = 0;
+		mtk_ufs_stage = 20;
 		IOReturn status = readBlocks(req.lba, req.count, req.buffer, &actual);
+		mtk_ufs_stage = 21;
 		if (req.completion.action != nullptr) {
+			mtk_ufs_stage = 22;
 			req.completion.action(req.completion.target, req.completion.parameter,
 			                      status, actual);
+			mtk_ufs_stage = 23;
 		}
 		if (req.buffer != nullptr) {
 			req.buffer->release();
@@ -363,9 +368,12 @@ IOReturn MtkUfsBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block,
 	 * the upper-layer completion on the caller's stack re-enters APFS/cluster
 	 * code while its read path is still active (observed as sporadic .19/.29
 	 * hangs and IOMemoryDescriptor/vm_kern panics during dyld cache hashing). */
+	mtk_ufs_stage = 10;
 	if (!fController->queueRead(block + fBlockOffset, nblks, buffer, completion)) {
+		mtk_ufs_stage = 12;
 		return kIOReturnNoMemory;
 	}
+	mtk_ufs_stage = 11;
 	return kIOReturnSuccess;
 }
 #endif
@@ -452,6 +460,10 @@ bool NativeUfs::adoptController()
 
 	bzero(fDescVa, kDescBufBytes);
 	dcacheCleanInv(fDescVa, kDescBufBytes);
+	bzero(fDataVa, kMaxXferBytes);
+	bzero(fVerifyVa, kMaxXferBytes);
+	dcacheCleanInv(fDataVa, kMaxXferBytes);
+	dcacheCleanInv(fVerifyVa, kMaxXferBytes);
 
 	// Quiesce interrupts and replace UEFI UTRL/UTMRL cleanly without resetting the HS-G3 link.
 	write32(kRegIe, 0U);
@@ -758,7 +770,9 @@ IOReturn NativeUfs::readBlocks(uint64_t lba, uint64_t count, IOMemoryDescriptor 
 		putBe16(cdb + 7, static_cast<uint16_t>(chunk));
 
 		uint8_t scsi = 0;
+		mtk_ufs_stage = 30;
 		status = execScsiLocked(kMtkUfsMainLun, cdb, 10U, bytes, true, &scsi);
+		mtk_ufs_stage = 31;
 		if (status != kIOReturnSuccess) {
 			__atomic_fetch_add(&native_ufs_read_errors, 1ULL, __ATOMIC_RELAXED);
 			break;
@@ -766,6 +780,7 @@ IOReturn NativeUfs::readBlocks(uint64_t lba, uint64_t count, IOMemoryDescriptor 
 		uint8_t scsi_verify = 0;
 		IOReturn vst = execScsiLocked(kMtkUfsMainLun, cdb, 10U, bytes, true,
 		                             &scsi_verify, fVerifyVa, fVerifyPa);
+		mtk_ufs_stage = 32;
 		if (vst != kIOReturnSuccess || memcmp(fDataVa, fVerifyVa, bytes) != 0) {
 			uint32_t diff = 0;
 			while (diff < bytes && fDataVa[diff] == fVerifyVa[diff]) {
@@ -786,12 +801,16 @@ IOReturn NativeUfs::readBlocks(uint64_t lba, uint64_t count, IOMemoryDescriptor 
 			      static_cast<unsigned int>(fVerifyVa[diff + 2]),
 			      static_cast<unsigned int>(fVerifyVa[diff + 3]));
 		}
+		mtk_ufs_stage = 33;
 		if (dst->writeBytes(doneBytes, fDataVa, bytes) != bytes) {
 			status = kIOReturnIOError;
 			__atomic_fetch_add(&native_ufs_read_errors, 1ULL, __ATOMIC_RELAXED);
 			break;
 		}
+		mtk_ufs_stage = 34;
 		IOByteCount rb = dst->readBytes(doneBytes, fVerifyVa, bytes);
+		dcacheCleanInv(fVerifyVa, bytes);
+		mtk_ufs_stage = 35;
 		if (rb != bytes || memcmp(fDataVa, fVerifyVa, bytes) != 0) {
 			uint32_t diff = 0;
 			while (diff < bytes && fDataVa[diff] == fVerifyVa[diff]) {
