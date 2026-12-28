@@ -508,7 +508,7 @@ compile_iokit_cpp(
     hid_src,
     hid_obj,
     OUT / "hid-compile.log",
-    extra_flags=["-I", str(OUT), "-Wno-unnecessary-virtual-specifier"],
+    extra_flags=["-I", str(OUT)],
 )
 hid_late = OUT / "NativeHidInput.late.o"
 stage_late_init(hid_obj, hid_late, "__GLOBAL__sub_I_NativeHidInput.cpp")
