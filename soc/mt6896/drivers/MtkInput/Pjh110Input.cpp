@@ -42,8 +42,6 @@ volatile uint32_t native_touch_hid_reports = 0;
 volatile int native_touch_xs[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 volatile int native_touch_ys[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 volatile int native_touch_ids[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-volatile uint32_t native_touch_edge_stats[4] = { 0, 0, 0, 0 };
-volatile uint32_t native_touch_hid_multi[3] = { 0, 0, 0 };
 volatile uint32_t pjh110_input_stats[16] = { 0 };
 
 static void (*volatile g_buttons_sink)(void *, uint32_t) = nullptr;
