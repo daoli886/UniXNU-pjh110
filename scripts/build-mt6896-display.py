@@ -259,6 +259,11 @@ public:
   const OriginalLegacySwapRequest *request=nullptr;
   memcpy(&request,reinterpret_cast<const unsigned char *>(this)+5480,sizeof(request));return request;
  }
+ static const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *request) {
+  const OriginalLegacySwapRequest *next=nullptr;
+  if(request)memcpy(&next,reinterpret_cast<const unsigned char *>(request)+2960,sizeof(next));
+  return next;
+ }
  bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *request) {
   auto self=reinterpret_cast<unsigned char *>(this);
   auto bytes=reinterpret_cast<const unsigned char *>(request);
