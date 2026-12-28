@@ -84,21 +84,13 @@ jobs:
           command -v unifdef >/dev/null || PKGS+=(unifdef)
           command -v mformat >/dev/null || PKGS+=(mtools)
           command -v zstd >/dev/null || PKGS+=(zstd)
-          if ! command -v llvm-objcopy >/dev/null && ! [ -x "$(brew --prefix llvm 2>/dev/null)/bin/llvm-objcopy" ]; then
-            PKGS+=(llvm)
-          fi
           if [ "${#PKGS[@]}" -gt 0 ]; then
             brew install "${PKGS[@]}"
           fi
           if ! command -v ipsw >/dev/null; then
             brew install --cask blacktop/tap/ipsw
           fi
-          LLVM_BIN="$(brew --prefix llvm 2>/dev/null)/bin"
-          if [ -d "$LLVM_BIN" ]; then
-            export PATH="$LLVM_BIN:$PATH"
-            echo "$LLVM_BIN" >> "$GITHUB_PATH"
-          fi
-          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput mformat mcopy ipsw unifdef zstd llvm-objcopy; do
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput mformat mcopy ipsw unifdef zstd; do
             command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 1; }
           done
 

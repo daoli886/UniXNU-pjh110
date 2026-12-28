@@ -133,20 +133,101 @@ def sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def find_llvm_objcopy() -> str:
-    direct = shutil.which("llvm-objcopy")
-    if direct:
-        return direct
-    for candidate in (
-        Path("/opt/homebrew/opt/llvm/bin/llvm-objcopy"),
-        Path("/usr/local/opt/llvm/bin/llvm-objcopy"),
-    ):
-        if candidate.is_file():
-            return str(candidate)
-    prefix = run(["brew", "--prefix", "llvm"], text=True).strip()
-    tool = Path(prefix) / "bin/llvm-objcopy"
-    require(tool.is_file(), f"llvm-objcopy not found at {tool}")
-    return str(tool)
+def stage_late_init(src_path: Path, dst_path: Path, init_sym: str) -> None:
+    """Pure-Python equivalent of:
+      llvm-objcopy --remove-section=__DATA,__mod_init_func --globalize-symbol=<init_sym>
+    Disables __DATA,__mod_init_func in place (renaming to __unixnu_noinit with
+    S_REGULAR, zero payload, 0 relocs so all section indices and __text bytes
+    stay invariant) and promotes init_sym from local to external defined while
+    updating LC_DYSYMTAB and all r_extern relocations cleanly for Apple ld.
+    """
+    buf = bytearray(src_path.read_bytes())
+    magic, _, _, _, ncmds, _, _, _ = struct.unpack_from("<IiiIIIII", buf, 0)
+    require(magic == 0xFEEDFACF, f"{src_path}: expected 64-bit Mach-O")
+
+    off = 32
+    sections = []
+    symtab_off = None
+    dysymtab_off = None
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", buf, off)
+        if cmd == 0x19:  # LC_SEGMENT_64
+            nsects = struct.unpack_from("<I", buf, off + 64)[0]
+            sec_off = off + 72
+            for _s in range(nsects):
+                sectname = buf[sec_off : sec_off + 16].split(b"\0", 1)[0].decode("ascii", "replace")
+                segname = buf[sec_off + 16 : sec_off + 32].split(b"\0", 1)[0].decode("ascii", "replace")
+                _, size, fileoff, _, reloff, nreloc, flags = struct.unpack_from("<QQIIIII", buf, sec_off + 32)
+                sections.append((sec_off, segname, sectname, size, fileoff, reloff, nreloc, flags))
+                sec_off += 80
+        elif cmd == 0x2:  # LC_SYMTAB
+            symtab_off = off
+        elif cmd == 0xB:  # LC_DYSYMTAB
+            dysymtab_off = off
+        off += cmdsize
+
+    require(symtab_off is not None, f"{src_path}: missing LC_SYMTAB")
+
+    # 1. Neutralize __DATA,__mod_init_func (S_MOD_INIT_FUNC_POINTERS = 0x9)
+    found_init_sec = False
+    for sec_off, segname, sectname, size, fileoff, reloff, nreloc, flags in sections:
+        if sectname == "__mod_init_func" or (flags & 0xFF) == 0x9:
+            found_init_sec = True
+            buf[sec_off : sec_off + 16] = b"__unixnu_noinit\0"
+            struct.pack_into("<III", buf, sec_off + 56, 0, 0, flags & ~0xFF)
+            if fileoff and size:
+                buf[fileoff : fileoff + size] = bytes(size)
+    require(found_init_sec, f"{src_path}: no __mod_init_func section found")
+
+    # 2. Globalize init_sym and maintain LC_DYSYMTAB ordering (locals, extdefs, undefs)
+    symoff, nsyms, stroff, _ = struct.unpack_from("<4I", buf, symtab_off + 8)
+    entries = []
+    target_idx = None
+    for idx in range(nsyms):
+        n_strx, n_type, n_sect, n_desc, n_value = struct.unpack_from("<IBBHQ", buf, symoff + idx * 16)
+        end = buf.index(b"\0", stroff + n_strx)
+        name = buf[stroff + n_strx : end].decode("ascii", "replace")
+        entries.append([n_strx, n_type, n_sect, n_desc, n_value, name])
+        if name == init_sym and (n_type & 0xE0) == 0 and (n_type & 0x0E) == 0x0E:
+            target_idx = idx
+    require(target_idx is not None, f"{src_path}: symbol {init_sym} not found")
+
+    if (entries[target_idx][1] & 0x01) == 0:
+        entries[target_idx][1] = (entries[target_idx][1] | 0x01) & ~0x10  # N_EXT, clear N_PEXT
+        if dysymtab_off is not None:
+            iloc, nloc, iext, nextdef, iundef, nundef = struct.unpack_from("<6I", buf, dysymtab_off + 8)
+            if iloc <= target_idx < iloc + nloc:
+                require(iext == iloc + nloc, f"{src_path}: non-contiguous LC_DYSYMTAB local/extdef ranges")
+                # Move target_idx to the start of extdefs (index iloc + nloc - 1)
+                new_order = (
+                    list(range(0, target_idx))
+                    + list(range(target_idx + 1, iloc + nloc))
+                    + [target_idx]
+                    + list(range(iloc + nloc, nsyms))
+                )
+                old_to_new = {old: new for new, old in enumerate(new_order)}
+                reordered = [entries[old] for old in new_order]
+                for new_idx, (n_strx, n_type, n_sect, n_desc, n_value, _) in enumerate(reordered):
+                    struct.pack_into("<IBBHQ", buf, symoff + new_idx * 16, n_strx, n_type, n_sect, n_desc, n_value)
+                struct.pack_into("<6I", buf, dysymtab_off + 8, iloc, nloc - 1, iext - 1, nextdef + 1, iundef, nundef)
+                # Remap every r_extern == 1 relocation in all active sections
+                for sec_off, segname, sectname, size, fileoff, reloff, nreloc, flags in sections:
+                    if sectname == "__mod_init_func" or (flags & 0xFF) == 0x9:
+                        continue
+                    for r in range(nreloc):
+                        r_addr, r_word = struct.unpack_from("<II", buf, reloff + r * 8)
+                        if (r_word >> 27) & 1:
+                            old_sym = r_word & 0xFFFFFF
+                            new_word = (r_word & ~0xFFFFFF) | old_to_new[old_sym]
+                            struct.pack_into("<II", buf, reloff + r * 8, r_addr, new_word)
+            else:
+                e = entries[target_idx]
+                struct.pack_into("<IBBHQ", buf, symoff + target_idx * 16, e[0], e[1], e[2], e[3], e[4])
+        else:
+            e = entries[target_idx]
+            struct.pack_into("<IBBHQ", buf, symoff + target_idx * 16, e[0], e[1], e[2], e[3], e[4])
+
+    dst_path.write_bytes(buf)
 
 
 def code_bytes(data: bytes) -> bytes:
@@ -291,21 +372,20 @@ sdk = run(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
 bindings_obj = OUT / "original-bindings.o"
 run(["xcrun", "clang", "-target", TRIPLE, "-isysroot", sdk, "-c", asm, "-o", bindings_obj])
 
-# 4. Stage late C++ initializers with llvm-objcopy
-objcopy = find_llvm_objcopy()
+# 4. Stage late C++ initializers without Homebrew llvm-objcopy
 legacy_late = OUT / "NativeLegacyDisplay.late.o"
-run([objcopy, "--remove-section=__DATA,__mod_init_func", "--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp", obj, legacy_late])
-require(code_bytes(raw) == code_bytes(legacy_late.read_bytes()), "NativeLegacyDisplay __text altered by objcopy")
+stage_late_init(obj, legacy_late, "__GLOBAL__sub_I_NativeLegacyDisplay.cpp")
+require(code_bytes(raw) == code_bytes(legacy_late.read_bytes()), "NativeLegacyDisplay __text altered by late staging")
 
 gop_obj = ROOT / "build/native-gop-presenter/NativeGOPPresenter.o"
 gop_late = ROOT / "build/native-gop-presenter/NativeGOPPresenter.late.o"
-run([objcopy, "--remove-section=__DATA,__mod_init_func", "--globalize-symbol=__GLOBAL__sub_I_NativeGOPPresenter.cpp", gop_obj, gop_late])
-require(code_bytes(gop_obj.read_bytes()) == code_bytes(gop_late.read_bytes()), "NativeGOPPresenter __text altered by objcopy")
+stage_late_init(gop_obj, gop_late, "__GLOBAL__sub_I_NativeGOPPresenter.cpp")
+require(code_bytes(gop_obj.read_bytes()) == code_bytes(gop_late.read_bytes()), "NativeGOPPresenter __text altered by late staging")
 
 aks_obj = ROOT / "build/apple-key-store-state/NativeKeyStoreEvents.o"
 aks_late = ROOT / "build/apple-key-store-state/NativeKeyStoreEvents.late.o"
-run([objcopy, "--remove-section=__DATA,__mod_init_func", "--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp", aks_obj, aks_late])
-require(code_bytes(aks_obj.read_bytes()) == code_bytes(aks_late.read_bytes()), "NativeKeyStoreEvents __text altered by objcopy")
+stage_late_init(aks_obj, aks_late, "__GLOBAL__sub_I_NativeKeyStoreEvents.cpp")
+require(code_bytes(aks_obj.read_bytes()) == code_bytes(aks_late.read_bytes()), "NativeKeyStoreEvents __text altered by late staging")
 
 # 5. Compile MT6896 Pjh110DisplayGlue.cpp using IOPlatformExpert.cpo.json
 recipe = ROOT / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"
