@@ -458,24 +458,107 @@ glue_src = DEVICE / "soc/mt6896/drivers/MtkDisplay/Pjh110DisplayGlue.cpp"
 glue_obj = OUT / "Pjh110DisplayGlue.o"
 compile_iokit_cpp(glue_src, glue_obj, OUT / "glue-compile.log")
 
+# 5b. Build ShengHidInput NativeHidInput against the original 21H461 IOHIDDevice ABI.
+# The 207-slot abstract device vtable and native constructor/destructor VAs
+# were verified against the PJH110 prelinked kernel (identical to sheng's
+# 21H461 original IOHIDFamily layout).
+hid_header = '''// Generated from the qualified original image; opaque private storage only.
+#pragma once
+#include <IOKit/IOService.h>
+#include <IOKit/IOMemoryDescriptor.h>
+class IOHIDDevice : public IOService {
+ OSDeclareAbstractStructors(IOHIDDevice)
+ unsigned char originalPrivate[0xd0-sizeof(IOService)];
+public:
+ using IOService::setProperty;
+ IOReturn Dispatch(IORPC) override;
+ void free() override;
+ bool init(OSDictionary *properties=nullptr) override;
+ bool setProperty(const OSSymbol *,OSObject *) override;
+ bool willTerminate(IOService *,IOOptionBits) override;
+ IOReturn configureReport(IOReportChannelList *,IOReportConfigureAction,void *,void *) override;
+ IOReturn updateReport(IOReportChannelList *,IOReportUpdateAction,void *,void *) override;
+ bool start(IOService *) override;
+ void stop(IOService *) override;
+ bool handleOpen(IOService *,IOOptionBits,void *) override;
+ void handleClose(IOService *,IOOptionBits) override;
+ bool handleIsOpen(const IOService *) const override;
+ bool matchPropertyTable(OSDictionary *,SInt32 *) override;
+ IOReturn message(UInt32,IOService *,void *) override;
+ IOReturn newUserClient(task_t,void *,UInt32,OSDictionary *,IOUserClient **) override;
+'''
+for i in range(168, 207):
+    if i == 171:
+        hid_header += ' virtual OSString *newTransportString() const;\n'
+    elif i == 173:
+        hid_header += ' virtual OSString *newProductString() const;\n'
+    elif i == 180:
+        hid_header += ' virtual IOReturn newReportDescriptor(IOMemoryDescriptor **) const=0;\n'
+    elif i == 181:
+        hid_header += ' virtual IOReturn handleReport(IOMemoryDescriptor *,unsigned,IOOptionBits);\n'
+    else:
+        hid_header += f' virtual __attribute__((deprecated("Unqualified prototype: never call from source"))) void opaque{i}();\n'
+hid_header += '};\nstatic_assert(sizeof(IOHIDDevice)==0xd0,"Original device instance size");\n'
+(OUT / "OriginalHidDeviceABI.h").write_text(hid_header, encoding="utf-8")
+
+hid_src = ROOT / "drivers/ShengHidInput/NativeHidInput.cpp"
+require(hid_src.is_file(), "ShengHidInput NativeHidInput.cpp missing (select component ShengHidInput)")
+hid_obj = OUT / "NativeHidInput.o"
+compile_iokit_cpp(
+    hid_src,
+    hid_obj,
+    OUT / "hid-compile.log",
+    extra_flags=["-I", str(OUT), "-Wno-unnecessary-virtual-specifier"],
+)
+hid_late = OUT / "NativeHidInput.late.o"
+stage_late_init(hid_obj, hid_late, "__GLOBAL__sub_I_NativeHidInput.cpp")
+require(code_bytes(hid_obj.read_bytes()) == code_bytes(hid_late.read_bytes()),
+        "NativeHidInput __text altered by late staging")
+
+hid_bindings = {
+    "__ZN11IOHIDDeviceC2EPK11OSMetaClass": 0xFFFFFFF004AD94F8,
+    "__ZN11IOHIDDeviceD2Ev": 0xFFFFFFF004AD9518,
+    "__ZN11IOHIDDevice10gMetaClassE": 0xFFFFFFF006AE6FA0,
+    "__ZTV11IOHIDDevice": 0xFFFFFFF005D045B0,
+}
+hid_asm = OUT / "hid-original-bindings.S"
+hid_asm.write_text("".join(f".globl {name}\n.set {name}, {va:#x}\n" for name, va in sorted(hid_bindings.items())), encoding="utf-8")
+hid_bindings_obj = OUT / "hid-original-bindings.o"
+run(["xcrun", "clang", "-target", TRIPLE, "-isysroot", sdk, "-c", str(hid_asm), "-o", str(hid_bindings_obj)])
+
+# 5c. Compile PJH110 physical buttons / HID glue and FocalTech FT3683G touch.
+mtk_input_dir = DEVICE / "soc/mt6896/drivers/MtkInput"
+input_src = mtk_input_dir / "Pjh110Input.cpp"
+touch_src = mtk_input_dir / "Pjh110Touch.cpp"
+input_obj = OUT / "Pjh110Input.o"
+touch_obj = OUT / "Pjh110Touch.o"
+compile_iokit_cpp(input_src, input_obj, OUT / "input-compile.log")
+compile_iokit_cpp(touch_src, touch_obj, OUT / "touch-compile.log")
+
 # 6. Archive into build/native-legacy-display/libNativeLegacyDisplay.late.a and write build-report.json
 archive = OUT / "libNativeLegacyDisplay.late.a"
 archive.unlink(missing_ok=True)
-run(["xcrun", "ar", "rcs", archive, legacy_late, bindings_obj, gop_late, aks_late, glue_obj])
+run(["xcrun", "ar", "rcs", archive, legacy_late, bindings_obj, gop_late, aks_late, glue_obj,
+     hid_late, hid_bindings_obj, input_obj, touch_obj])
 
 sources = [
     ROOT / "drivers/GopFramebuffer/NativeLegacyDisplay.cpp",
     ROOT / "drivers/GopFramebuffer/NativeGOPPresenter.cpp",
     ROOT / "drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp",
+    ROOT / "drivers/ShengHidInput/NativeHidInput.cpp",
+    input_src,
+    touch_src,
 ]
 report = {
-    "source_sha256": {str(p.relative_to(ROOT)): sha(p) for p in sources},
+    "source_sha256": {str(p.relative_to(ROOT)) if p.is_relative_to(ROOT) else str(p): sha(p) for p in sources},
     "glue_source_sha256": sha(glue_src),
     "generated_abi_sha256": sha(OUT / "OriginalLegacyFramebufferABI.h"),
+    "generated_hid_abi_sha256": sha(OUT / "OriginalHidDeviceABI.h"),
     "archive_sha256": sha(archive),
     "virtual_entries": 358,
     "owned_entries": owned,
     "binding_count": len(bindings),
+    "hid_bindings": hid_bindings,
 }
 (OUT / "build-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 print(

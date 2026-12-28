@@ -36,6 +36,7 @@ extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 // MT6896 video_console.c hooks (mt6896-console-dsi-pstore.patch)
 extern void mt6896_console_pause(void);
 extern void mt6896_dsi_present_external(bool force);
+extern void native_hid_input_probe_async(void);
 
 // Late-staged C++ static initializers (globalized via llvm-objcopy)
 extern void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
@@ -638,6 +639,7 @@ void native_legacy_display_probe(void)
 void native_legacy_display_late_probe(void)
 {
 	native_keystore_probe();
+	native_hid_input_probe_async();
 
 	IOService *display = gPendingLegacyDisplay;
 	if (display == nullptr) {
