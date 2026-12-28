@@ -23,7 +23,7 @@
 #include <string.h>
 #include "Pjh110Input.h"
 
-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 
 #define SPI2_BASE     0x11012000UL
 #define TOPCKGEN_BASE 0x10000000UL
