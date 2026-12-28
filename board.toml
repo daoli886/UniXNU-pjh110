@@ -102,6 +102,7 @@ kernel_args = [
   "gop-hw-vblank=0",
   "offline-key-events=1",
   "offline-hid-input=1",
+  "offline-hid-auto-home=15",
   "touch-hid=1",
   "buttons=1",
   "aks=1",

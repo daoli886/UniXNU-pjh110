@@ -100,6 +100,7 @@ DIRS = [
     ("networkd", 0o755),
     ("preferences/Logging/Processes", 0o755),
     ("preferences/Logging/Subsystems", 0o755),
+    ("preferences/SystemConfiguration", 0o755),
     ("protected/trustd", 0o755),
     ("root/Library/Preferences", 0o755),
     ("run", 0o1777),
@@ -205,8 +206,17 @@ def main() -> None:
                     BKNoWatchdogs=True,
                     FBLaunchWatchdogExceptions={"com.apple.purplebuddy": 100.0},
                     MCForceShowCloudConfigurationUI=False,
+                    SBAutoLockTime=-1,
+                    SBDisableAutoLock=True,
                 ),
             )
+            pm_plist = mount / "preferences/SystemConfiguration/com.apple.PowerManagement.plist"
+            pm_plist.parent.mkdir(parents=True, exist_ok=True)
+            pm_plist.write_bytes(plistlib.dumps(
+                {"SystemPowerSettings": {"SleepDisabled": True}},
+                fmt=plistlib.FMT_BINARY,
+            ))
+            pm_plist.chmod(0o644)
             for home in ("mobile", "root"):
                 write_plist(
                     mount, home, "com.apple.migration",

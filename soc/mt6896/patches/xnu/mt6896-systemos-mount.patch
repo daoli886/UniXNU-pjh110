@@ -2,7 +2,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index d9b30eb..268ccf0 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8170,6 +8170,245 @@ static const char * init_programs[] = {
+@@ -8170,6 +8170,249 @@ static const char * init_programs[] = {
   * 3		2		NA		/usr/appleinternal/sbin/launchd.development
   * 4		3		1		/sbin/launchd
   */
@@ -30,6 +30,7 @@ index d9b30eb..268ccf0 100644
 +extern volatile uint32_t native_aks_calls;
 +extern volatile uint32_t mt6896_cpufreq_est_mhz[4];
 +extern volatile uint32_t mt6896_cpufreq_req_khz[3];
++extern void pjh110_input_pstore_summary(char *buf, size_t cap);
 +
 +static void
 +mtk_pstore_puts(const char *s)
@@ -122,6 +123,9 @@ index d9b30eb..268ccf0 100644
 +		}
 +	}
 +	snprintf(tbuf, sizeof(tbuf), "*** MT6896 PROCS: total=%u%s\n", total_procs, pbuf);
++	mtk_pstore_puts(tbuf);
++	tbuf[0] = '\0';
++	pjh110_input_pstore_summary(tbuf, sizeof(tbuf));
 +	mtk_pstore_puts(tbuf);
 +}
 +
@@ -248,7 +252,7 @@ index d9b30eb..268ccf0 100644
  void
  load_init_program(proc_t p)
  {
-@@ -8189,6 +8428,30 @@ load_init_program(proc_t p)
+@@ -8189,6 +8432,30 @@ load_init_program(proc_t p)
  	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
  	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
  #endif

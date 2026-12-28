@@ -12,11 +12,13 @@
 #include <kern/thread.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSIterator.h>
+#include <libkern/c++/OSKext.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSObject.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include <vm/pmap.h>
@@ -35,6 +37,9 @@ IOService *native_hid_input_allocate(void);
 IOService *native_hid_touch_allocate(void);
 IOService *native_hid_power_key_allocate(void);
 
+extern volatile uint32_t native_legacy_transfer_calls;
+extern volatile uint32_t native_touch_edge_stats[4];
+
 // NativeHidInput.cpp extern globals (seqlock-protected touch snapshot).
 volatile uint32_t native_touch_seq = 0;
 volatile uint32_t native_touch_count = 0;
@@ -50,6 +55,14 @@ static void (*volatile g_touch_sink)(void *) = nullptr;
 static void *volatile g_touch_ctx = nullptr;
 static volatile int g_probe_started = 0;
 static volatile uint32_t g_obs_count[8] = { 0 };
+static volatile uint32_t g_home_request = 0;
+static volatile int g_last_px = -1;
+static volatile int g_last_py = -1;
+static volatile uint32_t g_drv_pp = 0;
+static volatile uint32_t g_drv_pu = 0;
+static volatile uint32_t g_drv_bi = 0;
+static volatile uint32_t g_keepawake_calls = 0;
+static char g_drv_class[32] = "none";
 }
 
 namespace {
@@ -178,11 +191,33 @@ int pjh110_buttons_sample_internal(uint32_t *pressed)
     return 0;
 }
 
+static void pjh110_keep_awake(const char *reason)
+{
+    static volatile uint64_t s_last_ms = 0;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    uint64_t now_ms = ns / 1000000ULL;
+    uint64_t stamped = now_ms ? now_ms : 1ULL;
+    uint64_t prev = __atomic_load_n(&s_last_ms, __ATOMIC_ACQUIRE);
+    if (prev && stamped >= prev && (stamped - prev) < 3000ULL) {
+        return;
+    }
+    if (!__atomic_compare_exchange_n(&s_last_ms, &prev, stamped, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        return;
+    }
+    if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+        root->setProperty("SleepDisabled", kOSBooleanTrue);
+        root->requestUserActive(root, reason ? reason : "pjh110 keepawake");
+        __atomic_add_fetch(&g_keepawake_calls, 1U, __ATOMIC_RELAXED);
+    }
+}
+
 void buttonsThread(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "pjh110-buttons");
     uint32_t raw_prev = 0, stable = 0, changes = 0;
     uint32_t last_sent = 0xFFFFFFFFU;
+    bool home_combo_latched = false;
     void (*seen_sink)(void *, uint32_t) = nullptr;
     void *seen_ctx = nullptr;
     for (;;) {
@@ -194,11 +229,26 @@ void buttonsThread(void *, wait_result_t)
                 if (changes >= 3U && stable != raw) {
                     stable = raw;
                     __atomic_store_n(&pjh110_input_stats[2], stable, __ATOMIC_RELAXED);
+                    if (stable != 0U) {
+                        pjh110_keep_awake("pjh110 button");
+                    }
                 }
             } else {
                 raw_prev = raw;
                 changes = 0;
             }
+        }
+        // Pressing Vol+ and Vol- together requests a Home button press (Report 2 bit 0)
+        // to unlock iPad7,1 Lock Screen or return to the Home Screen.
+        uint32_t emit = stable;
+        if ((stable & (kBtnVolUp | kBtnVolDown)) == (kBtnVolUp | kBtnVolDown)) {
+            if (!home_combo_latched) {
+                home_combo_latched = true;
+                __atomic_store_n(&g_home_request, 1U, __ATOMIC_RELEASE);
+            }
+            emit &= ~(kBtnVolUp | kBtnVolDown);
+        } else if ((stable & (kBtnVolUp | kBtnVolDown)) == 0U) {
+            home_combo_latched = false;
         }
         void (*sink)(void *, uint32_t) = g_buttons_sink;
         void *ctx = g_buttons_ctx;
@@ -208,13 +258,13 @@ void buttonsThread(void *, wait_result_t)
             seen_ctx = ctx;
             last_sent = 0xFFFFFFFFU;
         }
-        if (seen_sink != nullptr && stable != last_sent) {
-            seen_sink(seen_ctx, stable);
-            last_sent = stable;
+        if (seen_sink != nullptr && emit != last_sent) {
+            seen_sink(seen_ctx, emit);
+            last_sent = emit;
             uint32_t rep = __atomic_add_fetch(&pjh110_input_stats[3], 1U, __ATOMIC_RELAXED);
             if (rep <= 24U) {
                 IOLog("MtkInput: buttons mask=0x%x rep=%u\n",
-                      (unsigned)stable, (unsigned)rep);
+                      (unsigned)emit, (unsigned)rep);
             }
         }
         IOSleep(10);
@@ -241,11 +291,18 @@ void publishTouch(const struct pjh110_touch_frame *frame)
         native_touch_ids[count] = (int)id;
         native_touch_xs[count] = (px * 30479) / 1079;
         native_touch_ys[count] = (py * 20319) / 2411;
+        if (count == 0U) {
+            __atomic_store_n(&g_last_px, px, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_last_py, py, __ATOMIC_RELAXED);
+        }
         count++;
     }
     native_touch_count = count;
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_seq = seq + 2U;
+    if (count > 0U) {
+        pjh110_keep_awake("pjh110 touch");
+    }
 
     uint32_t frames = __atomic_add_fetch(&pjh110_input_stats[6], 1U, __ATOMIC_RELAXED);
     if (frames <= 12U || (frames % 200U) == 0U) {
@@ -285,23 +342,27 @@ void touchThread(void *, wait_result_t)
 void statsThread(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "pjh110-input-stats");
+    unsigned tick = 0;
     for (;;) {
-        IOSleep(30000);
-        IOLog("MtkInput: stats stage=%u btn_ready=%u btn_mask=0x%x btn_rep=%u touch_frames=%u hid_touch_rep=%u t_open=%u t_ok=%u t_crc=%u t_spi=%u t_down=%u obs=%u/%u/%u\n",
-              (unsigned)__atomic_load_n(&pjh110_input_stats[0], __ATOMIC_RELAXED),
-              (unsigned)__atomic_load_n(&pjh110_input_stats[1], __ATOMIC_RELAXED),
-              (unsigned)__atomic_load_n(&pjh110_input_stats[2], __ATOMIC_RELAXED),
-              (unsigned)__atomic_load_n(&pjh110_input_stats[3], __ATOMIC_RELAXED),
-              (unsigned)__atomic_load_n(&pjh110_input_stats[6], __ATOMIC_RELAXED),
-              (unsigned)__atomic_load_n(&native_touch_hid_reports, __ATOMIC_RELAXED),
-              (unsigned)__atomic_load_n(&pjh110_touch_stats[0], __ATOMIC_RELAXED),
-              (unsigned)__atomic_load_n(&pjh110_touch_stats[4], __ATOMIC_RELAXED),
-              (unsigned)__atomic_load_n(&pjh110_touch_stats[5], __ATOMIC_RELAXED),
-              (unsigned)__atomic_load_n(&pjh110_touch_stats[6], __ATOMIC_RELAXED),
-              (unsigned)__atomic_load_n(&pjh110_touch_stats[8], __ATOMIC_RELAXED),
-              (unsigned)__atomic_load_n(&g_obs_count[3], __ATOMIC_RELAXED),
-              (unsigned)__atomic_load_n(&g_obs_count[4], __ATOMIC_RELAXED),
-              (unsigned)__atomic_load_n(&g_obs_count[6], __ATOMIC_RELAXED));
+        pjh110_keep_awake("pjh110 keepawake");
+        IOSleep(10000);
+        if ((++tick % 3U) == 0U) {
+            IOLog("MtkInput: stats stage=%u btn_ready=%u btn_mask=0x%x btn_rep=%u touch_frames=%u hid_touch_rep=%u t_open=%u t_ok=%u t_crc=%u t_spi=%u t_down=%u obs=%u/%u/%u\n",
+                  (unsigned)__atomic_load_n(&pjh110_input_stats[0], __ATOMIC_RELAXED),
+                  (unsigned)__atomic_load_n(&pjh110_input_stats[1], __ATOMIC_RELAXED),
+                  (unsigned)__atomic_load_n(&pjh110_input_stats[2], __ATOMIC_RELAXED),
+                  (unsigned)__atomic_load_n(&pjh110_input_stats[3], __ATOMIC_RELAXED),
+                  (unsigned)__atomic_load_n(&pjh110_input_stats[6], __ATOMIC_RELAXED),
+                  (unsigned)__atomic_load_n(&native_touch_hid_reports, __ATOMIC_RELAXED),
+                  (unsigned)__atomic_load_n(&pjh110_touch_stats[0], __ATOMIC_RELAXED),
+                  (unsigned)__atomic_load_n(&pjh110_touch_stats[4], __ATOMIC_RELAXED),
+                  (unsigned)__atomic_load_n(&pjh110_touch_stats[5], __ATOMIC_RELAXED),
+                  (unsigned)__atomic_load_n(&pjh110_touch_stats[6], __ATOMIC_RELAXED),
+                  (unsigned)__atomic_load_n(&pjh110_touch_stats[8], __ATOMIC_RELAXED),
+                  (unsigned)__atomic_load_n(&g_obs_count[3], __ATOMIC_RELAXED),
+                  (unsigned)__atomic_load_n(&g_obs_count[4], __ATOMIC_RELAXED),
+                  (unsigned)__atomic_load_n(&g_obs_count[6], __ATOMIC_RELAXED));
+        }
     }
 }
 
@@ -382,11 +443,14 @@ void inputProbeThread(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "pjh110-hidprobe");
     __atomic_store_n(&pjh110_input_stats[0], 1U, __ATOMIC_RELAXED);
+    pjh110_keep_awake("pjh110 boot");
 
     kern_return_t load_status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
     IOLog("MtkInput: IOHIDFamily load=%d\n", (int)load_status);
     if (load_status == 0) {
-        (void)OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDEventDriver");
+        (void)OSKext::loadKextWithIdentifier(
+            "com.apple.iokit.IOHIDEventDriver",
+            true, false, kOSKextExcludeNone, kOSKextExcludeNone, nullptr);
     }
 
     const OSSymbol *cls_name = OSSymbol::withCString("IOHIDDevice");
@@ -445,10 +509,11 @@ void inputProbeThread(void *, wait_result_t)
         OSSafeReleaseNULL(device);
     }
 
-    unsigned buttons_enabled = 0;
+    unsigned buttons_enabled = 0, power_key_split = 0;
     bool want_buttons = PE_parse_boot_argn("buttons", &buttons_enabled, sizeof(buttons_enabled)) &&
                         buttons_enabled == 1U;
-    if (started && want_buttons) {
+    PE_parse_boot_argn("power-key-split", &power_key_split, sizeof(power_key_split));
+    if (started && want_buttons && power_key_split == 1U) {
         IOService *power_key = native_hid_power_key_allocate();
         bool pk_valid = power_key != nullptr && power_key->metaCast("IOHIDDevice") &&
                         power_key->init();
@@ -613,12 +678,87 @@ extern "C" void native_hid_input_observed(unsigned event, int result)
     }
 }
 
-extern "C" void native_hid_live_checkpoint(IOService *)
+extern "C" void native_hid_live_checkpoint(IOService *device)
 {
     __atomic_add_fetch(&pjh110_input_stats[7], 1U, __ATOMIC_RELAXED);
+    if (!device) return;
+    if (IORegistryEntry *driver = findEventDriver(device, 4U)) {
+        static IORegistryEntry *published_for = nullptr;
+        if (device->getProperty("Built-In") && (published_for != driver || !hasDigitizerPair(driver))) {
+            published_for = driver;
+            publishDigitizer(driver);
+            __atomic_store_n(&pjh110_input_stats[13], 1U, __ATOMIC_RELAXED);
+        }
+        const OSMetaClass *mc = driver->getMetaClass();
+        const char *cls = mc ? mc->getClassName() : "unknown";
+        strlcpy(g_drv_class, cls, sizeof(g_drv_class));
+        OSObject *pp = driver->copyProperty("PrimaryUsagePage");
+        OSObject *pu = driver->copyProperty("PrimaryUsage");
+        OSObject *bi = driver->copyProperty("Built-In");
+        OSNumber *ppn = OSDynamicCast(OSNumber, pp);
+        OSNumber *pun = OSDynamicCast(OSNumber, pu);
+        __atomic_store_n(&g_drv_pp, ppn ? ppn->unsigned32BitValue() : 0U, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_drv_pu, pun ? pun->unsigned32BitValue() : 0U, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_drv_bi, (bi == kOSBooleanTrue) ? 1U : 0U, __ATOMIC_RELAXED);
+        OSSafeReleaseNULL(bi);
+        OSSafeReleaseNULL(pu);
+        OSSafeReleaseNULL(pp);
+    }
 }
 
 extern "C" bool native_hid_input_requested(void)
 {
+    if (__atomic_exchange_n(&g_home_request, 0U, __ATOMIC_ACQ_REL) != 0U) {
+        return true;
+    }
+    if (__atomic_load_n(&native_legacy_transfer_calls, __ATOMIC_RELAXED) < 2U) {
+        return false;
+    }
+    static unsigned auto_cfg = 0, auto_first = 0, auto_count = 1, auto_interval = 20, auto_sent = 0;
+    static uint64_t auto_next = 0, auto_freq = 0;
+    if (!auto_cfg) {
+        auto_cfg = 1U;
+        PE_parse_boot_argn("offline-hid-auto-home", &auto_first, sizeof(auto_first));
+        PE_parse_boot_argn("offline-hid-auto-home-count", &auto_count, sizeof(auto_count));
+        PE_parse_boot_argn("offline-hid-auto-home-interval", &auto_interval, sizeof(auto_interval));
+        if (auto_count > 8U) auto_count = 8U;
+        if (auto_interval < 5U) auto_interval = 5U;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(auto_freq));
+        if (auto_first && auto_freq) {
+            uint64_t now = 0;
+            __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(now));
+            auto_next = now + static_cast<uint64_t>(auto_first) * auto_freq;
+        }
+    }
+    if (auto_first && auto_freq && auto_sent < auto_count) {
+        uint64_t now = 0;
+        __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(now));
+        if (now >= auto_next) {
+            ++auto_sent;
+            auto_next += static_cast<uint64_t>(auto_interval) * auto_freq;
+            return true;
+        }
+    }
     return false;
+}
+
+extern "C" void pjh110_input_pstore_summary(char *buf, size_t cap)
+{
+    if (!buf || cap < 32U) return;
+    snprintf(buf, cap,
+             "*** MT6896 INPUT: stage=%u drv=%s pp=0x%x pu=%u bi=%u edge=%u/%u/%u btn=%u tf=%u hr=%u xy=(%d,%d) ka=%u\n",
+             (unsigned)__atomic_load_n(&pjh110_input_stats[0], __ATOMIC_RELAXED),
+             g_drv_class,
+             (unsigned)__atomic_load_n(&g_drv_pp, __ATOMIC_RELAXED),
+             (unsigned)__atomic_load_n(&g_drv_pu, __ATOMIC_RELAXED),
+             (unsigned)__atomic_load_n(&g_drv_bi, __ATOMIC_RELAXED),
+             (unsigned)__atomic_load_n(&native_touch_edge_stats[0], __ATOMIC_RELAXED),
+             (unsigned)__atomic_load_n(&native_touch_edge_stats[1], __ATOMIC_RELAXED),
+             (unsigned)__atomic_load_n(&native_touch_edge_stats[2], __ATOMIC_RELAXED),
+             (unsigned)__atomic_load_n(&pjh110_input_stats[3], __ATOMIC_RELAXED),
+             (unsigned)__atomic_load_n(&pjh110_input_stats[6], __ATOMIC_RELAXED),
+             (unsigned)__atomic_load_n(&native_touch_hid_reports, __ATOMIC_RELAXED),
+             __atomic_load_n(&g_last_px, __ATOMIC_RELAXED),
+             __atomic_load_n(&g_last_py, __ATOMIC_RELAXED),
+             (unsigned)__atomic_load_n(&g_keepawake_calls, __ATOMIC_RELAXED));
 }
