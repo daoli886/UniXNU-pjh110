@@ -9,7 +9,7 @@ default = "xnu"
 
 [ui]
 title = "UniXNU - OPPO Reno11 (MT6896)"
-scale = 0
+scale = 2
 logo = true
 console = "auto"
 

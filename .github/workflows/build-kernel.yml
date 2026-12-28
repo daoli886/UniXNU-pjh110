@@ -160,6 +160,16 @@ jobs:
             mformat -i artifacts/pjh110-esp-4k.img -M 4096 -T 15360 -c 1 -v PJH110ESP ::
             rm -rf /tmp/esp4k-stage && mkdir -p /tmp/esp4k-stage
             mcopy -s -i artifacts/payload.img ::/EFI /tmp/esp4k-stage/
+            python3 - <<'PY'
+from pathlib import Path
+p = Path("/tmp/esp4k-stage/EFI/UniXNU/unixnu.toml")
+t = p.read_text(encoding="utf-8")
+if "[ui]" not in t:
+    t = t.replace("[kits]\n", "[ui]\nscale = 2\n[kits]\n", 1)
+elif "scale =" not in t:
+    t = t.replace("[ui]\n", "[ui]\nscale = 2\n", 1)
+p.write_text(t, encoding="utf-8")
+PY
             mcopy -s -i artifacts/pjh110-esp-4k.img /tmp/esp4k-stage/EFI ::/
             rm -rf /tmp/esp4k-stage
             python3 -c 'import struct; b=open("artifacts/pjh110-esp-4k.img","rb").read(64); assert struct.unpack_from("<H",b,11)[0]==4096, b[:64]'
