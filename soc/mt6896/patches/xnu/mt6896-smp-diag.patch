@@ -1,6 +1,6 @@
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
-@@ -1175,6 +1175,80 @@
+@@ -1175,6 +1175,95 @@
  
  	/* track depth of debugger/panic entry */
  	CPUDEBUGGERCOUNT++;
@@ -13,6 +13,10 @@
 +			extern volatile uint32_t *mt6896_wdt_regs;
 +			extern int proc_selfpid(void);
 +			extern volatile uint32_t mtk_ufs_stage;
++			extern volatile uint64_t mt6896_tlbi_flushes_0toN;
++			extern volatile uint64_t mt6896_tlbi_flushes_Nto0;
++			extern volatile uint64_t mt6896_tlbi_lazy_skips;
++			extern volatile uint64_t mt6896_tlbi_timeouts;
 +			static char mt6896_prbuf[192];
 +			const char *mt6896_rs = "\n*** MT6896 PSTORE-PANIC-RESET entering\n";
 +			while (*mt6896_rs != '\0') { mt6896_pstore_putc(*mt6896_rs++); }
@@ -38,6 +42,17 @@
 +				}
 +			}
 +			mt6896_pstore_putc('\n');
++			{
++				int tn = snprintf(mt6896_prbuf, sizeof(mt6896_prbuf),
++				    "*** MT6896 TLBI-BRIDGE: 0toN=%llu Nto0=%llu lazy=%llu to=%llu\n",
++				    (unsigned long long)__atomic_load_n(&mt6896_tlbi_flushes_0toN, __ATOMIC_RELAXED),
++				    (unsigned long long)__atomic_load_n(&mt6896_tlbi_flushes_Nto0, __ATOMIC_RELAXED),
++				    (unsigned long long)__atomic_load_n(&mt6896_tlbi_lazy_skips, __ATOMIC_RELAXED),
++				    (unsigned long long)__atomic_load_n(&mt6896_tlbi_timeouts, __ATOMIC_RELAXED));
++				for (int i = 0; i < tn && i < (int)sizeof(mt6896_prbuf); ++i) {
++					mt6896_pstore_putc(mt6896_prbuf[i]);
++				}
++			}
 +			{
 +				char mt6896_srow[320];
 +				for (unsigned mt6896_si = 0; mt6896_si < 24; mt6896_si++) {
@@ -81,7 +96,7 @@
  
  #if defined(__arm64__)
  	{
-@@ -1206,6 +1280,18 @@
+@@ -1206,6 +1295,18 @@
  				}
  			}
  			mt6896_panic_putc('\n');

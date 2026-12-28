@@ -1,0 +1,363 @@
+--- a/osfmk/arm64/tlb.h
++++ b/osfmk/arm64/tlb.h
+@@ -48,6 +48,12 @@
+  */
+ #endif /* __ARM_KERNEL_PROTECT__ */
+ 
++#ifdef __cplusplus
++extern "C" void mt6896_tlbi_bridge_sync(void);
++#else
++extern void mt6896_tlbi_bridge_sync(void);
++#endif
++
+ static inline void
+ sync_tlb_flush(void)
+ {
+@@ -57,6 +63,7 @@
+ 	__builtin_arm_dsb(DSB_ISH);
+ #endif /* HAS_FEAT_XS */
+ 	__builtin_arm_isb(ISB_SY);
++	mt6896_tlbi_bridge_sync();
+ }
+ 
+ static inline void
+@@ -77,6 +84,7 @@
+ {
+ 	__builtin_arm_dsb(DSB_ISH);
+ 	__builtin_arm_isb(ISB_SY);
++	mt6896_tlbi_bridge_sync();
+ }
+ 
+ #endif //
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -33,6 +33,7 @@
+ 
+ #include <kern/machine.h>
+ #include <kern/cpu_number.h>
++#include <kern/debug.h>
+ #include <kern/thread.h>
+ #include <kern/percpu.h>
+ #include <kern/timer_queue.h>
+@@ -558,6 +559,228 @@
+ 	}
+ }
+ 
++/*
++ * Two-domain GICv3 SGI 0 TLBI bridge for MediaTek MT6896 (PJH110):
++ * BL31/GenieZone EL2 boots CPU 0 in BL33's VTTBR_EL2.VMID domain while
++ * PSCI_CPU_ON boots CPU 1..7 in the OS kernel's VTTBR_EL2.VMID domain.
++ * Hardware inner-shareable TLBIs (`tlbi ...is`) are coherent within
++ * {CPU 1..7} and isolated from {CPU 0}. Bridging {CPU 0} <-> {CPU 1..7}
++ * via GICv3 SGI 0 restores full 8-core TLB coherency without BL31 changes.
++ */
++static volatile uint64_t mt6896_tlbi_req_cpu0 = 0;
++static volatile uint64_t mt6896_tlbi_ack_cpu0 = 0;
++static volatile uint64_t mt6896_tlbi_req_sec = 0;
++static volatile uint64_t mt6896_tlbi_ack_sec = 0;
++static volatile uint32_t mt6896_tlbi_online_mask = 0;
++static volatile uint32_t mt6896_tlbi_cpu0_idle = 0;
++static uint64_t mt6896_tlbi_phys_id[MAX_CPUS];
++static uint64_t mt6896_tlbi_timeout_ticks = 65000ULL;
++
++volatile uint64_t mt6896_tlbi_flushes_0toN = 0;
++volatile uint64_t mt6896_tlbi_flushes_Nto0 = 0;
++volatile uint64_t mt6896_tlbi_lazy_skips = 0;
++volatile uint64_t mt6896_tlbi_timeouts = 0;
++
++static inline uint64_t
++mt6896_tlbi_cntpct(void)
++{
++	uint64_t val;
++	__asm__ volatile ("mrs %0, cntpct_el0" : "=r" (val));
++	return val;
++}
++
++static inline void
++mt6896_tlbi_send_sgi0(uint64_t mpidr)
++{
++	unsigned aff0 = (unsigned)(mpidr & 0xFFULL);
++	if (aff0 >= 16U) {
++		return;
++	}
++	uint64_t sgi = ((mpidr & 0xFF00000000ULL) << 16) |
++	    ((mpidr & 0xFF0000ULL) << 16) |
++	    ((mpidr & 0xFF00ULL) << 8) |
++	    (1ULL << aff0);
++	__builtin_arm_dsb(DSB_ISHST);
++	__asm__ volatile ("msr icc_sgi1r_el1, %0\n\tisb" :: "r" (sgi) : "memory");
++}
++
++static inline void
++mt6896_tlbi_kick_domain(uint32_t mask, int to_cpu0, int broadcast_all)
++{
++	if (to_cpu0) {
++		mt6896_tlbi_send_sgi0(mt6896_tlbi_phys_id[0]);
++		return;
++	}
++	uint32_t sec_mask = mask & ~1U;
++	if (sec_mask == 0U) {
++		return;
++	}
++	if (!broadcast_all) {
++		unsigned target = (unsigned)__builtin_ctz(sec_mask);
++		if (target < MAX_CPUS) {
++			mt6896_tlbi_send_sgi0(mt6896_tlbi_phys_id[target]);
++		}
++	} else {
++		for (unsigned i = 1; i < MAX_CPUS; ++i) {
++			if ((sec_mask & (1U << i)) != 0U) {
++				mt6896_tlbi_send_sgi0(mt6896_tlbi_phys_id[i]);
++			}
++		}
++	}
++}
++
++void mt6896_tlbi_bridge_cpu_online(int cpu);
++void
++mt6896_tlbi_bridge_cpu_online(int cpu)
++{
++	if (cpu < 0 || cpu >= MAX_CPUS) {
++		return;
++	}
++	uint64_t mpidr = 0;
++	__asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
++	mt6896_tlbi_phys_id[cpu] = mpidr;
++	if (cpu == 0) {
++		uint64_t freq = 0;
++		__asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
++		mt6896_tlbi_timeout_ticks =
++		    (freq >= 1000ULL && freq <= 1000000000ULL) ? (freq / 200ULL) : 65000ULL;
++	} else {
++		__asm__ volatile ("dsb ish\n\ttlbi vmalle1is\n\tdsb ish\n\tisb" ::: "memory");
++	}
++	__atomic_fetch_or(&mt6896_tlbi_online_mask, (1U << (unsigned)cpu), __ATOMIC_RELEASE);
++}
++
++int mt6896_tlbi_service_local(void);
++int
++mt6896_tlbi_service_local(void)
++{
++	uint32_t mask = __atomic_load_n(&mt6896_tlbi_online_mask, __ATOMIC_ACQUIRE);
++	if ((mask & 1U) == 0U || (mask & ~1U) == 0U) {
++		return 0;
++	}
++	int cpu = cpu_number();
++	int serviced = 0;
++	if (cpu == 0) {
++		for (;;) {
++			uint64_t req = __atomic_load_n(&mt6896_tlbi_req_cpu0, __ATOMIC_SEQ_CST);
++			uint64_t ack = __atomic_load_n(&mt6896_tlbi_ack_cpu0, __ATOMIC_ACQUIRE);
++			if (req <= ack) {
++				break;
++			}
++			__asm__ volatile ("dsb ish\n\ttlbi vmalle1\n\tdsb nsh\n\tisb" ::: "memory");
++			uint64_t cur = __atomic_load_n(&mt6896_tlbi_ack_cpu0, __ATOMIC_RELAXED);
++			while (cur < req) {
++				if (__atomic_compare_exchange_n(&mt6896_tlbi_ack_cpu0, &cur, req, 1,
++				    __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
++					break;
++				}
++			}
++			serviced = 1;
++		}
++	} else if (cpu > 0) {
++		for (;;) {
++			uint64_t req = __atomic_load_n(&mt6896_tlbi_req_sec, __ATOMIC_SEQ_CST);
++			uint64_t ack = __atomic_load_n(&mt6896_tlbi_ack_sec, __ATOMIC_ACQUIRE);
++			if (req <= ack) {
++				break;
++			}
++			__asm__ volatile ("dsb ish\n\ttlbi vmalle1is\n\tdsb ish\n\tisb" ::: "memory");
++			uint64_t cur = __atomic_load_n(&mt6896_tlbi_ack_sec, __ATOMIC_RELAXED);
++			while (cur < req) {
++				if (__atomic_compare_exchange_n(&mt6896_tlbi_ack_sec, &cur, req, 1,
++				    __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
++					break;
++				}
++			}
++			serviced = 1;
++		}
++	}
++	return serviced;
++}
++
++void mt6896_tlbi_idle_enter(void);
++void
++mt6896_tlbi_idle_enter(void)
++{
++	if (cpu_number() != 0) {
++		return;
++	}
++	__atomic_store_n(&mt6896_tlbi_cpu0_idle, 1U, __ATOMIC_SEQ_CST);
++	(void)mt6896_tlbi_service_local();
++}
++
++void mt6896_tlbi_idle_exit(void);
++void
++mt6896_tlbi_idle_exit(void)
++{
++	if (cpu_number() != 0) {
++		return;
++	}
++	__atomic_store_n(&mt6896_tlbi_cpu0_idle, 0U, __ATOMIC_SEQ_CST);
++	(void)mt6896_tlbi_service_local();
++}
++
++void
++mt6896_tlbi_bridge_sync(void)
++{
++	uint32_t mask = __atomic_load_n(&mt6896_tlbi_online_mask, __ATOMIC_ACQUIRE);
++	if ((mask & 1U) == 0U || (mask & ~1U) == 0U) {
++		return;
++	}
++	if (!not_in_kdp || panic_active() || kernel_debugger_entry_count != 0U) {
++		return;
++	}
++	int cpu = cpu_number();
++	if (cpu < 0) {
++		return;
++	}
++	(void)mt6896_tlbi_service_local();
++
++	uint64_t start = mt6896_tlbi_cntpct();
++	uint64_t limit = mt6896_tlbi_timeout_ticks;
++	unsigned spins = 0;
++
++	if (cpu == 0) {
++		uint64_t my_req = __atomic_add_fetch(&mt6896_tlbi_req_sec, 1ULL, __ATOMIC_SEQ_CST);
++		__atomic_fetch_add(&mt6896_tlbi_flushes_0toN, 1ULL, __ATOMIC_RELAXED);
++		mt6896_tlbi_kick_domain(mask, 0, 0);
++		while (__atomic_load_n(&mt6896_tlbi_ack_sec, __ATOMIC_ACQUIRE) < my_req) {
++			(void)mt6896_tlbi_service_local();
++			if ((++spins & 0xFFU) == 0U) {
++				if ((mt6896_tlbi_cntpct() - start) >= limit) {
++					__atomic_fetch_add(&mt6896_tlbi_timeouts, 1ULL, __ATOMIC_RELAXED);
++					break;
++				}
++				mask = __atomic_load_n(&mt6896_tlbi_online_mask, __ATOMIC_ACQUIRE);
++				mt6896_tlbi_kick_domain(mask, 0, 1);
++			}
++			__asm__ volatile ("yield" ::: "memory");
++		}
++	} else {
++		uint64_t my_req = __atomic_add_fetch(&mt6896_tlbi_req_cpu0, 1ULL, __ATOMIC_SEQ_CST);
++		if (__atomic_load_n(&mt6896_tlbi_cpu0_idle, __ATOMIC_SEQ_CST) != 0U) {
++			__atomic_fetch_add(&mt6896_tlbi_lazy_skips, 1ULL, __ATOMIC_RELAXED);
++			return;
++		}
++		__atomic_fetch_add(&mt6896_tlbi_flushes_Nto0, 1ULL, __ATOMIC_RELAXED);
++		mt6896_tlbi_kick_domain(mask, 1, 0);
++		while (__atomic_load_n(&mt6896_tlbi_ack_cpu0, __ATOMIC_ACQUIRE) < my_req) {
++			if (__atomic_load_n(&mt6896_tlbi_cpu0_idle, __ATOMIC_ACQUIRE) != 0U) {
++				break;
++			}
++			(void)mt6896_tlbi_service_local();
++			if ((++spins & 0xFFU) == 0U) {
++				if ((mt6896_tlbi_cntpct() - start) >= limit) {
++					__atomic_fetch_add(&mt6896_tlbi_timeouts, 1ULL, __ATOMIC_RELAXED);
++					break;
++				}
++				mt6896_tlbi_kick_domain(mask, 1, 1);
++			}
++			__asm__ volatile ("yield" ::: "memory");
++		}
++	}
++}
++
+ void
+ cpu_signal_handler(void)
+ {
+@@ -577,6 +800,11 @@
+ {
+ 	cpu_data_t     *cpu_data_ptr = getCpuDatap();
+ 	unsigned int    cpu_signal;
++
++	if (mt6896_tlbi_service_local() && !disable_signal &&
++	    os_atomic_load(&cpu_data_ptr->cpu_signal, acquire) == 0) {
++		return;
++	}
+ 
+ 	cpu_data_ptr->cpu_stat.ipi_cnt++;
+ 	cpu_data_ptr->cpu_stat.ipi_cnt_wake++;
+@@ -705,6 +933,7 @@
+ 
+ 	cpu_data_ptr->cpu_flags |= StartedState;
+ 	ml_init_interrupt();
++	mt6896_tlbi_bridge_cpu_online(cpu_data_ptr->cpu_number);
+ }
+ 
+ processor_t
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -599,12 +599,16 @@
+ 		// <rdar://problem/15827409> CPU1 Stuck in WFIWT Because of MMU Prefetch
+ 		typhoon_prepare_for_wfi();
+ #endif
++		extern void mt6896_tlbi_idle_enter(void);
++		extern void mt6896_tlbi_idle_exit(void);
++		mt6896_tlbi_idle_enter();
+ 		__builtin_arm_dsb(DSB_SY);
+ #if HAS_RETENTION_STATE
+ 		arm64_retention_wfi();
+ #else
+ 		__builtin_arm_wfi();
+ #endif
++		mt6896_tlbi_idle_exit();
+ 
+ #if defined(APPLETYPHOON)
+ 		// <rdar://problem/15827409> CPU1 Stuck in WFIWT Because of MMU Prefetch
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -337,19 +337,8 @@
+ platform_cache_idle_enter(
+ 	void)
+ {
++	/* MT6896 SMP: set/way DC CISW/CSW is unsafe across active cores on ARMv8. */
+ 	platform_cache_disable();
+-
+-	/*
+-	 * If we're only using a single CPU, just write back any
+-	 * dirty cachelines.  We can avoid doing housekeeping
+-	 * on CPU data that would normally be modified by other
+-	 * CPUs.
+-	 */
+-	if (up_style_idle_exit && (real_ncpus == 1)) {
+-		CleanPoU_Dcache();
+-	} else {
+-		FlushPoU_Dcache();
+-	}
+ }
+ 
+ boolean_t
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -364,7 +364,7 @@
+ 		cpuid_cache_info_p->c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
+ 		cpuid_cache_info_p->c_l2size = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
+ 		cpuid_cache_info_p->c_inner_cache_size = cpuid_cache_info_p->c_dsize;
+-		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_l2size;
++		cpuid_cache_info_p->c_bulksize_op = 0; /* MT6896 SMP: avoid set/way FlushPoC_Dcache */
+ 
+ 		/* capri has a 2MB L2 cache unlike every other SoC up to this
+ 		 * point with a 1MB L2 cache, so to get the same performance
+@@ -386,7 +386,7 @@
+ 		cpuid_cache_info_p->c_l2size = 0;
+ 
+ 		cpuid_cache_info_p->c_inner_cache_size = cpuid_cache_info_p->c_dsize;
+-		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_dsize;
++		cpuid_cache_info_p->c_bulksize_op = 0; /* MT6896 SMP: avoid set/way FlushPoC_Dcache */
+ 	}
+ 
+ 	if (cpuid_cache_info_p->c_unified == 0) {
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -614,7 +614,7 @@
+  * have a data dependency on prior loads in order to avoid a data race.
+  */
+ #define FLUSH_PTE_STRONG()                                                             \
+-	__builtin_arm_dsb(DSB_ISHST);
++	__builtin_arm_dsb(DSB_ISH);
+ 
+ /**
+  * Write enough page table entries to map a single VM page. On systems where the
