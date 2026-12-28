@@ -352,7 +352,7 @@ immediate -v verbose text console activation).
 +	uint64_t freq = mtk_cntfrq();
 +	uint64_t now = mtk_cntpct();
 +	if (!force && mt6896_last_present_ticks != 0 &&
-+	    (now - mt6896_last_present_ticks) < (freq / 30ULL)) {
++	    (now - mt6896_last_present_ticks) < (freq / 15ULL)) {
 +		return;
 +	}
 +
@@ -507,14 +507,12 @@ immediate -v verbose text console activation).
  	if (gc_initialized && gc_enabled) {
  		VCPUTC_LOCK_LOCK();
  		if (gc_enabled) {
-@@ -1241,6 +1556,13 @@
+@@ -1241,6 +1556,11 @@
  		abandon_preemption_disable_measurement();
  #endif /* SCHED_HYGIENE_DEBUG */
  		VCPUTC_LOCK_UNLOCK();
 +#if defined(__arm64__)
-+		if (c == '\n') {
-+			mt6896_dsi_present(true);
-+		} else if (poll) {
++		if (c == '\n' || poll) {
 +			mt6896_dsi_present(false);
 +		}
 +#endif

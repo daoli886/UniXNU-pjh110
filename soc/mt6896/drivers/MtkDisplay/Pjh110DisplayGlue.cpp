@@ -109,12 +109,139 @@ volatile uint32_t native_legacy_frame_count = 0;
 volatile uint32_t native_legacy_client_calls = 0;
 volatile uint32_t native_legacy_retirement_calls = 0;
 volatile uint32_t native_legacy_vsync_sent = 0;
+volatile uint32_t native_legacy_vsync_hz = 0;
+volatile uint32_t native_legacy_vsync_events[6] = { 0, 0, 0, 0, 0, 0 };
 volatile uint64_t native_legacy_object = 0;
 volatile uint32_t native_keyevents_stage = 0;
 volatile int native_keyevents_status = -1;
 volatile uint32_t native_keyevents_refused_opens = 0;
 volatile uint32_t native_aks_opens = 0;
 volatile uint32_t native_aks_calls = 0;
+volatile uint32_t mt6896_cpufreq_est_mhz[4] = { 0, 0, 0, 0 };
+volatile uint32_t mt6896_cpufreq_req_khz[3] = { 0, 0, 0 };
+
+// ---------------------------------------------------------------------------
+// MT6896 3-Cluster CPUFreq Max-OPP Unlock (verified on PJH110 hardware)
+// ---------------------------------------------------------------------------
+// CSRAM performance domains (0x00118000 + 0x3c00):
+//   0x0011bc10: domain0 (4x Cortex-A55, max 2000 MHz)
+//   0x0011bd30: domain1 (3x Cortex-A78, max 3000 MHz)
+//   0x0011be50: domain2 (1x Cortex-A78 Prime, max 3100 MHz)
+//   0x0011c0cc: is_khz_mode (1 -> write target kHz directly to +0x88)
+
+static void
+mt6896_sample_armpll(const char *tag)
+{
+	IODeviceMemory *pllMem = IODeviceMemory::withRange(0x1000C000ULL, 0x4000U);
+	IODeviceMemory *divMem = IODeviceMemory::withRange(0x0C538000ULL, 0x4000U);
+	IOMemoryMap *pllMap = pllMem ? pllMem->map() : nullptr;
+	IOMemoryMap *divMap = divMem ? divMem->map() : nullptr;
+	if (pllMap && divMap) {
+		const volatile uint8_t *pllBase = reinterpret_cast<const volatile uint8_t *>(pllMap->getVirtualAddress());
+		const volatile uint8_t *divBase = reinterpret_cast<const volatile uint8_t *>(divMap->getVirtualAddress());
+		static const uint32_t kPllOff[4] = { 0x20CU, 0x21CU, 0x22CU, 0x23CU };
+		static const uint32_t kDivOff[4] = { 0x22A0U, 0x22A4U, 0x22A8U, 0x22E0U };
+		uint32_t mhz[4] = { 0, 0, 0, 0 };
+		for (unsigned i = 0; i < 4U; ++i) {
+			uint32_t pv = *reinterpret_cast<const volatile uint32_t *>(pllBase + kPllOff[i]);
+			uint32_t dv = *reinterpret_cast<const volatile uint32_t *>(divBase + kDivOff[i]);
+			uint64_t pcw = pv & 0x3FFFFFULL;
+			uint32_t posdiv = 1U << ((pv >> 24) & 7U);
+			uint32_t f = static_cast<uint32_t>((26ULL * pcw) / (16384ULL * posdiv));
+			uint32_t ck = (dv >> 17) & 0x1FU;
+			if (ck == 10U) {
+				f /= 2U;
+			} else if (ck == 11U) {
+				f /= 4U;
+			}
+			mhz[i] = f;
+			__atomic_store_n(&mt6896_cpufreq_est_mhz[i], f, __ATOMIC_RELAXED);
+		}
+		IOLog("MtkCpuFreq: %s armpll_mhz=[%u/%u/%u/%u]\n", tag, mhz[0], mhz[1], mhz[2], mhz[3]);
+	}
+	OSSafeReleaseNULL(divMap);
+	OSSafeReleaseNULL(pllMap);
+	OSSafeReleaseNULL(divMem);
+	OSSafeReleaseNULL(pllMem);
+}
+
+static void
+mt6896_cpufreq_boost(void)
+{
+	static volatile uint32_t sBoosted = 0;
+	if (__atomic_exchange_n(&sBoosted, 1U, __ATOMIC_ACQ_REL) != 0U) {
+		return;
+	}
+	unsigned enabled = 1U;
+	if (PE_parse_boot_argn("mtk-cpufreq", &enabled, sizeof(enabled)) && enabled == 0U) {
+		IOLog("MtkCpuFreq: disabled by boot-arg mtk-cpufreq=0\n");
+		return;
+	}
+
+	mt6896_sample_armpll("before");
+
+	IODeviceMemory *mem = IODeviceMemory::withRange(0x00118000ULL, 0x8000U);
+	IOMemoryMap *map = mem ? mem->map() : nullptr;
+	if (!map) {
+		IOLog("MtkCpuFreq: CSRAM map failed\n");
+		OSSafeReleaseNULL(mem);
+		return;
+	}
+	volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+	uint32_t khzMode = *reinterpret_cast<const volatile uint32_t *>(base + 0x40CCU);
+	static const uint32_t kDomOff[3] = { 0x3C10U, 0x3D30U, 0x3E50U };
+
+	for (unsigned dom = 0; dom < 3U; ++dom) {
+		volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(base + kDomOff[dom]);
+		uint32_t en0 = r[0x84U / 4U];
+		uint32_t st0 = r[0x8CU / 4U];
+		uint32_t table[32];
+		unsigned count = 0;
+		for (; count < 32U; ++count) {
+			uint32_t row = r[count];
+			uint32_t mhz = row & 0xFFFU;
+			if (row == UINT32_MAX || mhz == 0U) {
+				break;
+			}
+			if (count > 0U && mhz == table[count - 1U]) {
+				break;
+			}
+			table[count] = mhz;
+		}
+		if (count == 0U) {
+			IOLog("MtkCpuFreq: dom=%u LUT empty en=%08x st=%08x\n", dom, en0, st0);
+			continue;
+		}
+		uint32_t st = st0;
+		if ((en0 & 1U) == 0U || (st & 3U) != 3U) {
+			r[0x84U / 4U] = 1U;
+			__asm__ volatile ("dsb sy" ::: "memory");
+			for (unsigned t = 0; t < 100U; ++t) {
+				st = r[0x8CU / 4U];
+				if ((st & 3U) == 3U) {
+					break;
+				}
+				IODelay(500);
+			}
+		}
+		if ((st & 1U) == 0U) {
+			IOLog("MtkCpuFreq: dom=%u disabled st=%08x max=%uMHz\n", dom, st, table[0]);
+			continue;
+		}
+		uint32_t want = khzMode ? (table[0] * 1000U) : 0U;
+		r[0x88U / 4U] = want;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		uint32_t rb = r[0x88U / 4U];
+		__atomic_store_n(&mt6896_cpufreq_req_khz[dom], khzMode ? rb : table[0] * 1000U, __ATOMIC_RELAXED);
+		IOLog("MtkCpuFreq: dom=%u khz=%u req=%u rb=%u range=%u..%uMHz\n",
+		      dom, khzMode, want, rb, table[count - 1U], table[0]);
+	}
+
+	IODelay(25000);
+	OSSafeReleaseNULL(map);
+	OSSafeReleaseNULL(mem);
+	mt6896_sample_armpll("after");
+}
 
 // ---------------------------------------------------------------------------
 // AppleKeyStoreState callbacks
@@ -439,8 +566,12 @@ void native_legacy_gpu_fallback_observed(int)
 {
 }
 
-void native_legacy_vsync_observed(unsigned event, unsigned)
+void native_legacy_vsync_observed(unsigned event, unsigned hz)
 {
+	if (event < 6U) {
+		__atomic_fetch_add(&native_legacy_vsync_events[event], 1U, __ATOMIC_RELAXED);
+	}
+	__atomic_store_n(&native_legacy_vsync_hz, hz, __ATOMIC_RELAXED);
 	if (event == 1U) {
 		__atomic_fetch_add(&native_legacy_vsync_sent, 1U, __ATOMIC_RELAXED);
 	}
@@ -452,6 +583,7 @@ void native_legacy_vsync_observed(unsigned event, unsigned)
 
 void native_legacy_display_probe(void)
 {
+	mt6896_cpufreq_boost();
 	if (native_legacy_stage != 0U) {
 		return;
 	}

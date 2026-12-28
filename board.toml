@@ -64,27 +64,25 @@ title = "UniXNU - OPPO Reno11 (PJH110)"
 kernel_args = [
   "-v",
   "debug=0x14e",
-  "-enable_kprintf_spam",
   "-no_slto_panic",
   # SMP: mt6896-smp-8cpu-clusters.patch raises MAX_CPUS 4->8 and
   # MAX_CPU_CLUSTERS 1->2 and makes the BCM2837 reset vector mask MPIDR with
   # 0xFFFF (cores are in Aff1, Aff0=0), so secondaries select their own
   # cpu_data; mt6896-smp-single-pset.patch disables Clutch multiple_psets so
   # all 8 CPUs share pset0 (multi-pset Clutch steal stub double-locks
-  # sched_lock). armcpu-spi-ipi=0 selects native SGI 0 self-IPIs; diag=1
-  # enables per-core ArmCpu stats; armcpu-edge=1 calls ml_cpu_init_completed.
+  # sched_lock). armcpu-spi-ipi=0 selects native SGI 0 self-IPIs;
+  # armcpu-edge=1 calls ml_cpu_init_completed.
   "smp=1",
   "armcpu-self-ipi=1",
   "armcpu-spi-ipi=0",
   "armcpu-edge=1",
-  "diag=1",
   # Real first panic found in run 31 pstore: "rootvp not authenticated after
   # mounting @bsd_init.c:1089" (the earlier thread_continue assertion was only
   # a nested panic during panic handling). rd=md0-ufs makes bsd_rooted_ramdisk()
   # skip the sealed-root gate while IOFindBSDRoot still matches by volume UUID
   # (upstream piano/fuxi boards use the same trick).
   "rd=md0-ufs",
-  "mtk-autoreset=120",
+  "mtk-autoreset=300",
   "-apfs_shared_datavolume",
   "disable-watchdogd=1",
   "boot-payload-release=1",

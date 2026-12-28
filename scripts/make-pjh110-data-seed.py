@@ -168,6 +168,9 @@ def main() -> None:
                 p = mount / marker
                 p.touch()
                 p.chmod(0o644)
+            zi = mount / "db/timezone/zoneinfo"
+            if not zi.exists() and not zi.is_symlink():
+                zi.symlink_to("/usr/share/zoneinfo")
             tz = mount / "db/timezone/localtime"
             if not tz.exists() and not tz.is_symlink():
                 tz.symlink_to("/var/db/timezone/zoneinfo/US/Pacific")
