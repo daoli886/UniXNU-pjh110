@@ -2,7 +2,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index d9b30eb..268ccf0 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8170,6 +8170,98 @@ static const char * init_programs[] = {
+@@ -8170,6 +8170,100 @@ static const char * init_programs[] = {
   * 3		2		NA		/usr/appleinternal/sbin/launchd.development
   * 4		3		1		/sbin/launchd
   */
@@ -11,6 +11,7 @@ index d9b30eb..268ccf0 100644
 +extern void commpage_update_dyld_flags(uint64_t);
 +extern void mt6896_pstore_putc(char c);
 +extern void IOSleep(unsigned int);
++extern volatile uint32_t mt6896_tlbi_online_mask;
 +extern volatile uint64_t mt6896_tlbi_flushes_0toN;
 +extern volatile uint64_t mt6896_tlbi_flushes_Nto0;
 +extern volatile uint64_t mt6896_tlbi_lazy_skips;
@@ -27,7 +28,8 @@ index d9b30eb..268ccf0 100644
 +	{
 +		char tbuf[160];
 +		int tn = snprintf(tbuf, sizeof(tbuf),
-+		    "\n*** MT6896 TLBI-BRIDGE: 0toN=%llu Nto0=%llu lazy=%llu to=%llu\n",
++		    "\n*** MT6896 TLBI-BRIDGE: mask=0x%x 0toN=%llu Nto0=%llu lazy=%llu to=%llu\n",
++		    (unsigned int)__atomic_load_n(&mt6896_tlbi_online_mask, __ATOMIC_RELAXED),
 +		    (unsigned long long)__atomic_load_n(&mt6896_tlbi_flushes_0toN, __ATOMIC_RELAXED),
 +		    (unsigned long long)__atomic_load_n(&mt6896_tlbi_flushes_Nto0, __ATOMIC_RELAXED),
 +		    (unsigned long long)__atomic_load_n(&mt6896_tlbi_lazy_skips, __ATOMIC_RELAXED),
@@ -101,7 +103,7 @@ index d9b30eb..268ccf0 100644
  void
  load_init_program(proc_t p)
  {
-@@ -8189,6 +8281,24 @@ load_init_program(proc_t p)
+@@ -8189,6 +8283,24 @@ load_init_program(proc_t p)
  	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
  	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
  #endif

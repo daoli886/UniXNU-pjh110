@@ -55,7 +55,7 @@
 +static volatile uint64_t mt6896_tlbi_ack_cpu0 = 0;
 +static volatile uint64_t mt6896_tlbi_req_sec = 0;
 +static volatile uint64_t mt6896_tlbi_ack_sec = 0;
-+static volatile uint32_t mt6896_tlbi_online_mask = 0;
++volatile uint32_t mt6896_tlbi_online_mask = 0;
 +static volatile uint32_t mt6896_tlbi_cpu0_idle = 0;
 +static uint64_t mt6896_tlbi_phys_id[MAX_CPUS];
 +static uint64_t mt6896_tlbi_timeout_ticks = 65000ULL;
@@ -288,6 +288,19 @@
  }
  
  processor_t
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -766,6 +766,10 @@
+ 	if (should_kprintf) {
+ 		kprintf("arm_cpu_init(): cpu %d online\n", cpu_data_ptr->cpu_number);
+ 	}
++	{
++		extern void mt6896_tlbi_bridge_cpu_online(int cpu);
++		mt6896_tlbi_bridge_cpu_online(cpu_data_ptr->cpu_number);
++	}
+ 
+ 	if (cpu_data_ptr == &BootCpuData) {
+ 		if (kdebug_enable == 0) {
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
 @@ -599,12 +599,16 @@
