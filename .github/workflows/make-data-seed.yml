@@ -39,11 +39,11 @@ jobs:
           repository: UniXNU/UniXNU
           ref: ${{ inputs.unixnu_ref || 'ccd2dc1b4e25d518e007812f39ce375164c8cebe' }}
           path: UniXNU
-          sparse-checkout: |
-            drivers/DarwinBoot/Test
+          submodules: recursive
 
       - name: Generate packed APFS Data seed
         run: |
+          mkdir -p out
           python3 device/scripts/make-pjh110-data-seed.py \
             out/scratch-data.img \
             --unixnu UniXNU \
