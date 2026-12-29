@@ -186,7 +186,76 @@ immediate -v verbose text console activation).
  
  #include <pexpert/pexpert.h>
  #include <sys/kdebug.h>
-@@ -1227,9 +1230,321 @@
+@@ -633,12 +636,17 @@
+ 	case 'D':               /* Line feed		 */
+ 	case 'E':
+ 		if (gc_y >= gc_scrreg_bottom - 1) {
++#if defined(__arm64__)
++			gc_clear_screen(0, 0, gc_scrreg_top, gc_scrreg_bottom, 2);
++			gc_y = gc_scrreg_top;
++#else
+ 			gc_scroll_up(1, gc_scrreg_top, gc_scrreg_bottom);
+ 			gc_y = gc_scrreg_bottom - 1;
++#endif
+ 		} else {
+ 			gc_y++;
+ 		}
+ 		if (ch == 'E') {
+ 			gc_x = 0;
+ 		}
+ 		break;
+@@ -887,40 +895,50 @@
+ 	case 0x0b:
+ 	case 0x0c:
+ 	case '\n':              /* Line feed		 */
+ 		if (gc_y >= gc_scrreg_bottom - 1) {
++#if defined(__arm64__)
++			gc_clear_screen(0, 0, gc_scrreg_top, gc_scrreg_bottom, 2);
++			gc_y = gc_scrreg_top;
++#else
+ 			gc_scroll_up(1, gc_scrreg_top, gc_scrreg_bottom);
+ 			gc_y = gc_scrreg_bottom - 1;
++#endif
+ 		} else {
+ 			gc_y++;
+ 		}
+ 		break;
+ 	case '\r':              /* Carriage return	 */
+ 		gc_x = 0;
+ 		gc_hanging_cursor = 0;
+ 		break;
+ 	case 0x0e:  /* Select G1 charset (Control-N) */
+ 		gc_charset_select = 1;
+ 		break;
+ 	case 0x0f:  /* Select G0 charset (Control-O) */
+ 		gc_charset_select = 0;
+ 		break;
+ 	case 0x18:  /* CAN : cancel */
+ 	case 0x1A:  /* like cancel */
+ 		/* well, i do nothing here, may be later */
+ 		break;
+ 	case '\033':            /* Escape		 */
+ 		gc_vt100state = ESesc;
+ 		gc_hanging_cursor = 0;
+ 		break;
+ 	default:
+ 		if (ch >= ' ') {
+ 			if (gc_hanging_cursor) {
+ 				gc_x = 0;
+ 				if (gc_y >= gc_scrreg_bottom - 1) {
++#if defined(__arm64__)
++					gc_clear_screen(0, 0, gc_scrreg_top, gc_scrreg_bottom, 2);
++					gc_y = gc_scrreg_top;
++#else
+ 					gc_scroll_up(1, gc_scrreg_top, gc_scrreg_bottom);
+ 					gc_y = gc_scrreg_bottom - 1;
++#endif
+ 				} else {
+ 					gc_y++;
+ 				}
+ 				gc_hanging_cursor = 0;
+ 			}
+@@ -1227,9 +1245,321 @@
  	gc_ops.update_color(color, fore);
  }
  
@@ -510,7 +579,7 @@ immediate -v verbose text console activation).
  	if (gc_initialized && gc_enabled) {
  		VCPUTC_LOCK_LOCK();
  		if (gc_enabled) {
-@@ -1241,6 +1556,11 @@
+@@ -1241,6 +1571,11 @@
  		abandon_preemption_disable_measurement();
  #endif /* SCHED_HYGIENE_DEBUG */
  		VCPUTC_LOCK_UNLOCK();
@@ -522,7 +591,7 @@ immediate -v verbose text console activation).
  	}
  }
  
-@@ -1263,15 +1585,15 @@
+@@ -1263,15 +1600,15 @@
     1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 2 };
  
  static uint32_t vc_colors[8][4] = {
@@ -546,7 +615,7 @@ immediate -v verbose text console activation).
  };
  
  static uint32_t vc_color_fore = 0;
-@@ -1723,7 +2045,7 @@
+@@ -1723,7 +2060,7 @@
  			break;
  		case 32:
  			for (col = 0; col < 8; col++) {
@@ -555,7 +624,7 @@ immediate -v verbose text console activation).
  			}
  			break;
  		}
-@@ -2895,6 +3217,13 @@
+@@ -2895,6 +3232,13 @@
  		} else {
  			vinfo = new_vinfo;
  		}
@@ -569,7 +638,7 @@ immediate -v verbose text console activation).
  
  		// If we changed the virtual address, remove the old mapping
  		if (newVideoVirt != 0) {
-@@ -2933,6 +3262,20 @@
+@@ -2933,6 +3277,20 @@
  	graphics_now = gc_graphics_boot && !gc_desire_text;
  	switch (op) {
  	case kPEGraphicsMode:
@@ -590,7 +659,7 @@ immediate -v verbose text console activation).
  		gc_graphics_boot = TRUE;
  		gc_desire_text = FALSE;
  		break;
-@@ -2969,6 +3312,11 @@
+@@ -2969,6 +3327,11 @@
  		gc_enable( !graphics_now );
  		gc_acquired = TRUE;
  		gc_desire_text = FALSE;

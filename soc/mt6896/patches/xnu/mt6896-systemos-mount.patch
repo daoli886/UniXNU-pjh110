@@ -2,7 +2,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index d9b30eb..268ccf0 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8170,6 +8170,276 @@ static const char * init_programs[] = {
+@@ -8170,6 +8170,314 @@ static const char * init_programs[] = {
   * 3		2		NA		/usr/appleinternal/sbin/launchd.development
   * 4		3		1		/sbin/launchd
   */
@@ -30,8 +30,20 @@ index d9b30eb..268ccf0 100644
 +extern volatile uint32_t native_aks_calls;
 +extern volatile uint32_t mt6896_cpufreq_est_mhz[4];
 +extern volatile uint32_t mt6896_cpufreq_req_khz[3];
++extern volatile uint32_t native_legacy_present_frames;
++extern volatile uint32_t native_legacy_present_black_frames;
++extern volatile uint32_t native_legacy_present_last_nz;
 +extern void pjh110_input_pstore_summary(char *buf, size_t cap);
 +extern void pjh110_usb_pstore_summary(char *buf, size_t cap);
++extern volatile uint32_t native_data_persist_state __attribute__((weak_import));
++extern volatile uint32_t native_data_persist_header __attribute__((weak_import));
++extern volatile uint32_t native_data_write_back __attribute__((weak_import));
++extern volatile uint64_t native_data_persist_present __attribute__((weak_import));
++extern volatile uint64_t native_data_persist_loaded __attribute__((weak_import));
++extern volatile uint64_t native_data_persist_writes __attribute__((weak_import));
++extern volatile uint64_t native_data_persist_syncs __attribute__((weak_import));
++extern volatile uint64_t native_data_persist_errors __attribute__((weak_import));
++extern volatile uint64_t native_data_flushes __attribute__((weak_import));
 +
 +volatile uint32_t mtk_autoreset_cancel = 0;
 +volatile uint32_t mtk_autoreset_remaining = 0;
@@ -93,7 +105,7 @@ index d9b30eb..268ccf0 100644
 +	mtk_pstore_puts(tbuf);
 +
 +	snprintf(tbuf, sizeof(tbuf),
-+	    "*** MT6896 DISPLAY: stage=%u swaps=%u rej=%u xfers=%u frames=%u clients=%u vsync=%uHz(st=%u rf=%u ar=%u sn=%u id=%u lt=%u) aks=%u/%u\n",
++	    "*** MT6896 DISPLAY: stage=%u swaps=%u rej=%u xfers=%u frames=%u clients=%u vsync=%uHz(st=%u rf=%u ar=%u sn=%u id=%u lt=%u) pres=%u/%u/%u aks=%u/%u\n",
 +	    (unsigned int)__atomic_load_n(&native_legacy_stage, __ATOMIC_RELAXED),
 +	    (unsigned int)__atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_RELAXED),
 +	    (unsigned int)__atomic_load_n(&native_legacy_swap_rejected_count, __ATOMIC_RELAXED),
@@ -107,6 +119,9 @@ index d9b30eb..268ccf0 100644
 +	    (unsigned int)__atomic_load_n(&native_legacy_vsync_events[1], __ATOMIC_RELAXED),
 +	    (unsigned int)__atomic_load_n(&native_legacy_vsync_events[2], __ATOMIC_RELAXED),
 +	    (unsigned int)__atomic_load_n(&native_legacy_vsync_events[3], __ATOMIC_RELAXED),
++	    (unsigned int)__atomic_load_n(&native_legacy_present_frames, __ATOMIC_RELAXED),
++	    (unsigned int)__atomic_load_n(&native_legacy_present_black_frames, __ATOMIC_RELAXED),
++	    (unsigned int)__atomic_load_n(&native_legacy_present_last_nz, __ATOMIC_RELAXED),
 +	    (unsigned int)__atomic_load_n(&native_aks_opens, __ATOMIC_RELAXED),
 +	    (unsigned int)__atomic_load_n(&native_aks_calls, __ATOMIC_RELAXED));
 +	mtk_pstore_puts(tbuf);
@@ -135,6 +150,20 @@ index d9b30eb..268ccf0 100644
 +	tbuf[0] = '\0';
 +	pjh110_usb_pstore_summary(tbuf, sizeof(tbuf));
 +	mtk_pstore_puts(tbuf);
++	if (&native_data_persist_state) {
++		snprintf(tbuf, sizeof(tbuf),
++		    "*** MT6896 PERSIST: state=%u hdr=%u wb=%u pres=%llu ld=%llu wr=%llu sy=%llu fl=%llu err=%llu\n",
++		    (unsigned int)__atomic_load_n(&native_data_persist_state, __ATOMIC_RELAXED),
++		    (unsigned int)(&native_data_persist_header ? __atomic_load_n(&native_data_persist_header, __ATOMIC_RELAXED) : 9U),
++		    (unsigned int)(&native_data_write_back ? __atomic_load_n(&native_data_write_back, __ATOMIC_RELAXED) : 0U),
++		    (unsigned long long)(&native_data_persist_present ? __atomic_load_n(&native_data_persist_present, __ATOMIC_RELAXED) : 0ULL),
++		    (unsigned long long)(&native_data_persist_loaded ? __atomic_load_n(&native_data_persist_loaded, __ATOMIC_RELAXED) : 0ULL),
++		    (unsigned long long)(&native_data_persist_writes ? __atomic_load_n(&native_data_persist_writes, __ATOMIC_RELAXED) : 0ULL),
++		    (unsigned long long)(&native_data_persist_syncs ? __atomic_load_n(&native_data_persist_syncs, __ATOMIC_RELAXED) : 0ULL),
++		    (unsigned long long)(&native_data_flushes ? __atomic_load_n(&native_data_flushes, __ATOMIC_RELAXED) : 0ULL),
++		    (unsigned long long)(&native_data_persist_errors ? __atomic_load_n(&native_data_persist_errors, __ATOMIC_RELAXED) : 0ULL));
++		mtk_pstore_puts(tbuf);
++	}
 +}
 +
 +static void
@@ -149,10 +178,12 @@ index d9b30eb..268ccf0 100644
 +		__atomic_store_n(&mtk_autoreset_cancel, 1U, __ATOMIC_RELEASE);
 +		__atomic_store_n(&mtk_autoreset_remaining, 0U, __ATOMIC_RELEASE);
 +		for (;;) {
-+			IOSleep(60000U);
-+			elapsed += 60U;
++			IOSleep(10000U);
++			elapsed += 10U;
 +			__atomic_store_n(&mtk_autoreset_elapsed, elapsed, __ATOMIC_RELAXED);
-+			mtk_log_telemetry(elapsed);
++			if ((elapsed % 60U) == 0U) {
++				mtk_log_telemetry(elapsed);
++			}
 +		}
 +	}
 +	__atomic_store_n(&mtk_autoreset_remaining, reset_sec, __ATOMIC_RELEASE);
@@ -223,6 +254,13 @@ index d9b30eb..268ccf0 100644
 +	error = mount(p, &request, &result);
 +	printf("mtk_data_mount: %s at /private/var (read-write) -> error=%d result=%d\n",
 +	    device_path, error, result);
++	if (&native_data_persist_state) {
++		printf("mtk_data_mount: persist state=%u hdr=%u wb=%u pres=%llu\n",
++		    (unsigned int)__atomic_load_n(&native_data_persist_state, __ATOMIC_RELAXED),
++		    (unsigned int)(&native_data_persist_header ? __atomic_load_n(&native_data_persist_header, __ATOMIC_RELAXED) : 9U),
++		    (unsigned int)(&native_data_write_back ? __atomic_load_n(&native_data_write_back, __ATOMIC_RELAXED) : 0U),
++		    (unsigned long long)(&native_data_persist_present ? __atomic_load_n(&native_data_persist_present, __ATOMIC_RELAXED) : 0ULL));
++	}
 +	return error;
 +}
 +
@@ -279,7 +317,7 @@ index d9b30eb..268ccf0 100644
  void
  load_init_program(proc_t p)
  {
-@@ -8189,6 +8459,30 @@ load_init_program(proc_t p)
+@@ -8189,6 +8497,30 @@ load_init_program(proc_t p)
  	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
  	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
  #endif
@@ -295,7 +333,7 @@ index d9b30eb..268ccf0 100644
 +			static int mtk_autoreset_armed;
 +			unsigned int reset_sec = 300U;
 +			PE_parse_boot_argn("mtk-autoreset", &reset_sec, sizeof(reset_sec));
-+			if (!mtk_autoreset_armed && reset_sec > 0U) {
++			if (!mtk_autoreset_armed) {
 +				thread_t mtk_thread = THREAD_NULL;
 +				if (kernel_thread_start(mtk_autoreset_thread, NULL, &mtk_thread) == KERN_SUCCESS) {
 +					mtk_autoreset_armed = 1;

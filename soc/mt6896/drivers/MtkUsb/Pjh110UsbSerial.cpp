@@ -333,6 +333,7 @@ struct MtkUsbState {
 	uint8_t ep0Buf[64] = {};
 	uint8_t lineCoding[7] = { 0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08 }; // 115200 8N1
 	bool lineCodingValid = false;
+	volatile uint32_t rebootReq = 0;
 
 	bool txReady = false;
 	bool txBusy = false;
@@ -1267,6 +1268,8 @@ void handleSetup(const uint8_t *s)
 			if (bReq == 0x22) {
 				gUsb.pendingDtr = wVal & 1U;
 				gUsb.dtrPending = true;
+			} else if (bReq == 0x23 && wVal != 0U) {
+				__atomic_store_n(&gUsb.rebootReq, 1U, __ATOMIC_RELEASE);
 			}
 			ep0Status();
 			return;
@@ -1297,6 +1300,13 @@ void ep0PollRx()
 		if (gUsb.ep0Sent >= 7U) {
 			memcpy(gUsb.lineCoding, gUsb.ep0Buf, 7U);
 			gUsb.lineCodingValid = true;
+			uint32_t baud = static_cast<uint32_t>(gUsb.lineCoding[0]) |
+			                (static_cast<uint32_t>(gUsb.lineCoding[1]) << 8) |
+			                (static_cast<uint32_t>(gUsb.lineCoding[2]) << 16) |
+			                (static_cast<uint32_t>(gUsb.lineCoding[3]) << 24);
+			if (baud == 1200U) {
+				__atomic_store_n(&gUsb.rebootReq, 1U, __ATOMIC_RELEASE);
+			}
 		}
 		ep0StartStatus(csr);
 		return;
@@ -1788,6 +1798,9 @@ void usbIoThread(void *, wait_result_t)
 {
 	char chunk[1024];
 	for (;;) {
+		if (__atomic_load_n(&gUsb.rebootReq, __ATOMIC_ACQUIRE) != 0U) {
+			cmdReboot();
+		}
 		bool cfg = __atomic_load_n(&gUsb.configured, __ATOMIC_ACQUIRE) != 0U;
 		bool dtr = __atomic_load_n(&gUsb.dtr, __ATOMIC_ACQUIRE) != 0U;
 

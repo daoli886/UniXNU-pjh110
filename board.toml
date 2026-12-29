@@ -50,6 +50,7 @@ archives = [
   "device:scripts/build-mt6896-ufs.py",
   "component:RamBlock",
   "device:scripts/build-mt6896-display.py",
+  "device:scripts/build-mt6896-mali.py",
 ]
 
 [kernel.embedded_components]
@@ -62,10 +63,11 @@ include_dirs = ["soc:dts"]
 
 [payload]
 volume = "PJH110ESP"
-size_mib = 60
+size_mib = 53
 loader = "firmware"
 title = "UniXNU - OPPO Reno11 (iOS 16.7.16)"
 kernel_args = [
+  "-v",
   "debug=0x14e",
   "-no_slto_panic",
   # SMP: mt6896-smp-8cpu-clusters.patch raises MAX_CPUS 4->8 and
@@ -86,10 +88,13 @@ kernel_args = [
   # (upstream piano/fuxi boards use the same trick).
   "rd=md0-ufs",
   "ignition_level=1",
-  "mtk-autoreset=300",
+  "mtk-autoreset=0",
   "-apfs_shared_datavolume",
   "disable-watchdogd=1",
   "boot-payload-release=1",
+  "gpu-addon=1",
+  "mali_gpu=1",
+  "mali-metal=1",
   "offline-mobile-graphics-load=1",
   "offline-legacy-register=1",
   "offline-legacy-phase=4",

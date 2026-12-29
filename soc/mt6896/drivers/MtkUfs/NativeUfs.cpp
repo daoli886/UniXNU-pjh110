@@ -25,6 +25,7 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -51,6 +52,26 @@ constexpr uint64_t kSystemOsWindowStart  = kIosOsPartStartLba + kRootApfsBlocks;
 constexpr uint64_t kSystemOsApfsStart    = kSystemOsWindowStart + 256ULL;
 constexpr uint64_t kSystemOsApfsBlocks   = 669696ULL;
 constexpr const char *kSystemOsVolumeUuid = "96096B28-B6DC-4BC7-9D3A-2632A0FE53F1";
+
+// Persistent Data overlay store window for NativeRamBlock (PersistOverlay.h),
+// placed in the unused tail of the 40 GiB iOS-OS GPT partition (sdc86) at +8 GiB
+// (LBA 54,087,680..55,136,255 = 4 GiB cap, 200 MiB safely past SystemOS and
+// 28 GiB before the end of iOS-OS; all writes are strictly clamped to this window).
+constexpr uint64_t kDataStoreStartLba    = kIosOsPartStartLba + 2097152ULL; // 54087680
+constexpr uint64_t kDataStoreMaxBlocks   = 1048576ULL; // 4 GiB ceiling
+constexpr const char *kDataVolumeUuid    = "9F9AFE08-D4A3-48FA-9603-D323C9B699A4";
+// Apple_APFS GPT Type GUID: 7C3457EF-0000-11AA-AA11-00306543ECAC (mixed-endian)
+constexpr uint8_t kAppleApfsTypeGuid[16] = {
+	0xEF, 0x57, 0x34, 0x7C, 0x00, 0x00, 0xAA, 0x11,
+	0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC
+};
+
+// Raw NGPUADD2 GPU addon staged at offset 53 MiB (13568 x 4 KiB blocks) inside
+// the 64 MiB boot_b partition (GPT[73] LBA 499200..515583) so older DarwinBoot
+// firmware without .gpuaddon support still delivers PearlMetal + PanVK + GPUEB/CSF fw.
+constexpr uint64_t kBootBDefaultStartLba = 499200ULL;
+constexpr uint64_t kGpuAddonBootBBlocks  = 13568ULL; // 53 MiB
+constexpr uint64_t kGpuAddonMaxBytes     = 11ULL * 1024ULL * 1024ULL;
 
 // UFSHCI MMIO offsets
 constexpr uint32_t kRegCap       = 0x00U;
@@ -138,7 +159,12 @@ volatile uint32_t native_ufs_hce          = 0;
 volatile uint64_t native_ufs_total_blocks = 0;
 volatile uint64_t native_ufs_read_ops     = 0;
 volatile uint64_t native_ufs_read_errors  = 0;
+volatile uint64_t native_ufs_write_ops    = 0;
+volatile uint64_t native_ufs_write_errors = 0;
 volatile uint32_t mtk_ufs_stage           = 0;
+extern int native_ram_block_volume_device(const char *uuid, dev_t *device, char *path, size_t size) __attribute__((weak_import));
+extern volatile uint64_t native_data_persist_writes __attribute__((weak_import));
+extern volatile uint64_t native_data_persist_syncs __attribute__((weak_import));
 }
 
 class NativeUfs;
@@ -206,6 +232,12 @@ class NativeUfs : public IOService {
 	uint64_t                  fTotalBlocks = 0;
 	uint32_t                  fBlockSize   = kBlockBytes;
 	bool                      fReady       = false;
+	uint64_t                  fIosOsStartLba = 0;
+	uint64_t                  fIosOsEndLba   = 0;
+	bool                      fIosOsVerified = false;
+	bool                      fStoreOpen     = false;
+	uint64_t                  fStoreStartLba = 0;
+	uint64_t                  fStoreBlocks   = 0;
 
 	struct PendingRead {
 		uint64_t           lba;
@@ -249,9 +281,37 @@ public:
 	void free() override;
 
 	IOReturn readBlocks(uint64_t lba, uint64_t count, IOMemoryDescriptor *dst, uint64_t *actualBytes);
+	bool readRawBytes(uint64_t lba, uint64_t byteLen, uint8_t *dst);
+	void preloadGpuAddon();
 	bool queueRead(uint64_t lba, uint64_t count, IOMemoryDescriptor *buffer,
 	               const IOStorageCompletion *completion);
+	bool storeOpen(uint64_t blocks, uint64_t *firstLba, const char **why);
+	bool storeRead(uint64_t rel, uint32_t count, void *dst);
+	bool storeWrite(uint64_t rel, uint32_t count, const void *src, bool fua);
+	bool storeSync();
+	unsigned storeGptCheck() const { return fIosOsVerified ? 0U : 1U; }
 };
+
+static NativeUfs *gUfsInstance = nullptr;
+static uint8_t *gUfsGpuAddonBuf = nullptr;
+static uint64_t gUfsGpuAddonSize = 0;
+
+extern "C" int mtk_ufs_gpu_addon(const uint8_t **data, uint64_t *bytes)
+{
+	if (!data || !bytes) {
+		return 0;
+	}
+	uint8_t *buf = __atomic_load_n(&gUfsGpuAddonBuf, __ATOMIC_ACQUIRE);
+	uint64_t sz = __atomic_load_n(&gUfsGpuAddonSize, __ATOMIC_RELAXED);
+	if (!buf || sz < 24ULL) {
+		*data = nullptr;
+		*bytes = 0;
+		return 0;
+	}
+	*data = buf;
+	*bytes = sz;
+	return 1;
+}
 
 void NativeUfs::workerLoop()
 {
@@ -680,8 +740,15 @@ void NativeUfs::inspectGptLocked()
 		}
 		name[k] = '\0';
 
+		if (strcmp(name, "iOS-OS") == 0 &&
+		    memcmp(e, kAppleApfsTypeGuid, sizeof(kAppleApfsTypeGuid)) == 0 &&
+		    startLba == kIosOsPartStartLba && endLba > kDataStoreStartLba) {
+			fIosOsStartLba = startLba;
+			fIosOsEndLba = endLba;
+			fIosOsVerified = true;
+		}
 		if (strcmp(name, "boot_a") == 0 || strcmp(name, "boot_b") == 0 ||
-		    strcmp(name, "userdata") == 0 || strcmp(name, "iOS16.5") == 0 ||
+		    strcmp(name, "userdata") == 0 || strcmp(name, "iOS-OS") == 0 ||
 		    strcmp(name, "super") == 0) {
 			IOLog("MtkUfs: GPT[%u] %-10s LBA %llu..%llu (%llu MiB)\n",
 			      i + 1U, name,
@@ -806,6 +873,82 @@ IOReturn NativeUfs::readBlocks(uint64_t lba, uint64_t count, IOMemoryDescriptor 
 	return status;
 }
 
+bool NativeUfs::readRawBytes(uint64_t lba, uint64_t byteLen, uint8_t *dst)
+{
+	if (!fReady || !fGate || !dst || byteLen == 0ULL) {
+		return false;
+	}
+	uint64_t remainBlks = (byteLen + fBlockSize - 1ULL) / fBlockSize;
+	uint64_t curLba = lba;
+	uint64_t copied = 0;
+	bool ok = true;
+
+	IOLockLock(fGate);
+	disable_preemption();
+	while (remainBlks > 0ULL) {
+		uint32_t maxBlks = kMaxXferBytes / fBlockSize;
+		uint32_t chunk = (remainBlks > maxBlks) ? maxBlks : static_cast<uint32_t>(remainBlks);
+		uint32_t bytes = chunk * fBlockSize;
+		uint8_t cdb[10];
+		bzero(cdb, sizeof(cdb));
+		cdb[0] = 0x28U;
+		putBe32(cdb + 2, static_cast<uint32_t>(curLba));
+		putBe16(cdb + 7, static_cast<uint16_t>(chunk));
+		uint8_t scsi = 0;
+		if (execScsiLocked(kMtkUfsMainLun, cdb, 10U, bytes, true, &scsi) != kIOReturnSuccess) {
+			ok = false;
+			break;
+		}
+		uint64_t take = byteLen - copied;
+		if (take > bytes) {
+			take = bytes;
+		}
+		memcpy(dst + copied, fDataVa, static_cast<size_t>(take));
+		copied += take;
+		curLba += chunk;
+		remainBlks -= chunk;
+	}
+	enable_preemption();
+	IOLockUnlock(fGate);
+	return ok && copied == byteLen;
+}
+
+void NativeUfs::preloadGpuAddon()
+{
+	uint8_t hdr[4096];
+	uint64_t addonLba = kBootBDefaultStartLba + kGpuAddonBootBBlocks;
+	if (!readRawBytes(addonLba, sizeof(hdr), hdr)) {
+		return;
+	}
+	if (memcmp(hdr, "NGPUADD2", 8) != 0) {
+		return;
+	}
+	uint32_t count = 0;
+	uint64_t total = 0;
+	memcpy(&count, hdr + 8, 4);
+	memcpy(&total, hdr + 16, 8);
+	if (count == 0U || count > 256U || total < 24ULL || total > kGpuAddonMaxBytes) {
+		IOLog("MtkUfs: ignoring malformed NGPUADD2 at LBA %llu (count=%u total=%llu)\n",
+		      static_cast<unsigned long long>(addonLba), count, static_cast<unsigned long long>(total));
+		return;
+	}
+	uint8_t *buf = static_cast<uint8_t *>(IOMalloc(static_cast<vm_size_t>(total)));
+	if (!buf) {
+		IOLog("MtkUfs: IOMalloc(%llu) failed for NGPUADD2\n", static_cast<unsigned long long>(total));
+		return;
+	}
+	if (!readRawBytes(addonLba, total, buf)) {
+		IOLog("MtkUfs: failed reading NGPUADD2 (%llu B) from LBA %llu\n",
+		      static_cast<unsigned long long>(total), static_cast<unsigned long long>(addonLba));
+		IOFree(buf, static_cast<vm_size_t>(total));
+		return;
+	}
+	__atomic_store_n(&gUfsGpuAddonSize, total, __ATOMIC_RELAXED);
+	__atomic_store_n(&gUfsGpuAddonBuf, buf, __ATOMIC_RELEASE);
+	IOLog("MtkUfs: loaded NGPUADD2 GpuAddon from boot_b+53MiB LBA %llu (%u files, %llu B)\n",
+	      static_cast<unsigned long long>(addonLba), count, static_cast<unsigned long long>(total));
+}
+
 bool NativeUfs::start(IOService *provider)
 {
 	if (!IOService::start(provider)) {
@@ -831,6 +974,7 @@ bool NativeUfs::start(IOService *provider)
 	}
 
 	fReady = true;
+	__atomic_store_n(&gUfsInstance, this, __ATOMIC_RELEASE);
 
 	fQueueLock = IOLockAlloc();
 	if (!fQueueLock) {
@@ -880,6 +1024,7 @@ bool NativeUfs::start(IOService *provider)
 	native_ufs_root_step = 3;
 	IOLog("MtkUfs: published IOBlockStorageDevice (%llu x %u B, read-only)\n",
 	      static_cast<unsigned long long>(fTotalBlocks), fBlockSize);
+	preloadGpuAddon();
 
 	/* Publish the SystemOS cryptex window from the unused iOS-OS partition tail. */
 	fSystemOsBlock = OSTypeAlloc(MtkUfsBlock);
@@ -915,6 +1060,10 @@ bool NativeUfs::start(IOService *provider)
 void NativeUfs::stop(IOService *provider)
 {
 	fReady = false;
+	fStoreOpen = false;
+	if (__atomic_load_n(&gUfsInstance, __ATOMIC_ACQUIRE) == this) {
+		__atomic_store_n(&gUfsInstance, static_cast<NativeUfs *>(nullptr), __ATOMIC_RELEASE);
+	}
 #if defined(MTK_UFS_PUBLISH_BLOCK) && MTK_UFS_PUBLISH_BLOCK
 	if (fBlockDev) {
 		fBlockDev->stop(this);
@@ -980,6 +1129,196 @@ extern "C" int mtk_systemos_device_path(char *out, size_t size)
 	return rc;
 }
 
+bool NativeUfs::storeOpen(uint64_t blocks, uint64_t *firstLba, const char **why)
+{
+	if (!fReady || !fGate) {
+		if (why) *why = "ufs not ready";
+		return false;
+	}
+	if (!fIosOsVerified || fIosOsStartLba != kIosOsPartStartLba) {
+		if (why) *why = "iOS-OS GPT partition not verified";
+		return false;
+	}
+	if (blocks == 0ULL || blocks > kDataStoreMaxBlocks ||
+	    kDataStoreStartLba + blocks - 1ULL > fIosOsEndLba) {
+		if (why) *why = "store window out of iOS-OS bounds";
+		return false;
+	}
+	fStoreStartLba = kDataStoreStartLba;
+	fStoreBlocks = blocks;
+	fStoreOpen = true;
+	if (firstLba) *firstLba = fStoreStartLba;
+	IOLog("MtkUfs: persistent Data store opened at iOS-OS tail LBA %llu (%llu x 4 KiB = %llu MiB)\n",
+	      static_cast<unsigned long long>(fStoreStartLba),
+	      static_cast<unsigned long long>(fStoreBlocks),
+	      static_cast<unsigned long long>((fStoreBlocks * kBlockBytes) >> 20));
+	return true;
+}
+
+bool NativeUfs::storeRead(uint64_t rel, uint32_t count, void *dst)
+{
+	if (!fReady || !fStoreOpen || !fGate || !dst || count == 0U ||
+	    rel >= fStoreBlocks || count > fStoreBlocks - rel) {
+		return false;
+	}
+	uint64_t curLba = fStoreStartLba + rel;
+	uint32_t remain = count;
+	uint8_t *out = static_cast<uint8_t *>(dst);
+	bool ok = true;
+
+	IOLockLock(fGate);
+	disable_preemption();
+	while (remain > 0U) {
+		uint32_t maxBlks = kMaxXferBytes / fBlockSize;
+		uint32_t chunk = (remain > maxBlks) ? maxBlks : remain;
+		uint32_t bytes = chunk * fBlockSize;
+		uint8_t cdb[10];
+		bzero(cdb, sizeof(cdb));
+		cdb[0] = 0x28U; // READ(10)
+		putBe32(cdb + 2, static_cast<uint32_t>(curLba));
+		putBe16(cdb + 7, static_cast<uint16_t>(chunk));
+		uint8_t scsi = 0;
+		if (execScsiLocked(kMtkUfsMainLun, cdb, 10U, bytes, true, &scsi) != kIOReturnSuccess) {
+			__atomic_fetch_add(&native_ufs_read_errors, 1ULL, __ATOMIC_RELAXED);
+			ok = false;
+			break;
+		}
+		memcpy(out, fDataVa, bytes);
+		__atomic_fetch_add(&native_ufs_read_ops, 1ULL, __ATOMIC_RELAXED);
+		out += bytes;
+		curLba += chunk;
+		remain -= chunk;
+	}
+	enable_preemption();
+	IOLockUnlock(fGate);
+	return ok;
+}
+
+bool NativeUfs::storeWrite(uint64_t rel, uint32_t count, const void *src, bool fua)
+{
+	if (!fReady || !fStoreOpen || !fGate || !src || count == 0U ||
+	    rel >= fStoreBlocks || count > fStoreBlocks - rel) {
+		return false;
+	}
+	uint64_t curLba = fStoreStartLba + rel;
+	uint32_t remain = count;
+	const uint8_t *in = static_cast<const uint8_t *>(src);
+	bool ok = true;
+
+	IOLockLock(fGate);
+	disable_preemption();
+	while (remain > 0U) {
+		uint32_t maxBlks = kMaxXferBytes / fBlockSize;
+		uint32_t chunk = (remain > maxBlks) ? maxBlks : remain;
+		uint32_t bytes = chunk * fBlockSize;
+		memcpy(fDataVa, in, bytes);
+		uint8_t cdb[10];
+		bzero(cdb, sizeof(cdb));
+		cdb[0] = 0x2AU; // WRITE(10)
+		cdb[1] = fua ? 0x08U : 0x00U; // FUA bit when write-through
+		putBe32(cdb + 2, static_cast<uint32_t>(curLba));
+		putBe16(cdb + 7, static_cast<uint16_t>(chunk));
+		uint8_t scsi = 0;
+		if (execScsiLocked(kMtkUfsMainLun, cdb, 10U, bytes, false, &scsi) != kIOReturnSuccess) {
+			__atomic_fetch_add(&native_ufs_write_errors, 1ULL, __ATOMIC_RELAXED);
+			ok = false;
+			break;
+		}
+		__atomic_fetch_add(&native_ufs_write_ops, 1ULL, __ATOMIC_RELAXED);
+		in += bytes;
+		curLba += chunk;
+		remain -= chunk;
+	}
+	enable_preemption();
+	IOLockUnlock(fGate);
+	if (ok && &native_data_persist_writes) {
+		__atomic_fetch_add(&native_data_persist_writes, count, __ATOMIC_RELAXED);
+	}
+	return ok;
+}
+
+bool NativeUfs::storeSync()
+{
+	if (!fReady || !fStoreOpen || !fGate) {
+		return false;
+	}
+	uint8_t cdb[10];
+	bzero(cdb, sizeof(cdb));
+	cdb[0] = 0x35U; // SYNCHRONIZE CACHE(10)
+	uint8_t scsi = 0;
+	IOLockLock(fGate);
+	disable_preemption();
+	IOReturn st = execScsiLocked(kMtkUfsMainLun, cdb, 10U, 0U, false, &scsi);
+	enable_preemption();
+	IOLockUnlock(fGate);
+	if (st == kIOReturnSuccess && &native_data_persist_syncs) {
+		__atomic_fetch_add(&native_data_persist_syncs, 1ULL, __ATOMIC_RELAXED);
+	}
+	return st == kIOReturnSuccess;
+}
+
+extern "C" unsigned native_ufs_store_mode(void)
+{
+	unsigned mode = 2U; // Default: direct read-write persistent overlay in iOS-OS tail
+	PE_parse_boot_argn("data-persist", &mode, sizeof(mode));
+	return (mode <= 2U) ? mode : 0U;
+}
+
+extern "C" int native_ufs_store_open(uint64_t blocks, uint64_t *firstLba, const char **why)
+{
+	NativeUfs *ufs = __atomic_load_n(&gUfsInstance, __ATOMIC_ACQUIRE);
+	if (!ufs) {
+		if (why) *why = "no NativeUfs instance";
+		return 0;
+	}
+	return ufs->storeOpen(blocks, firstLba, why) ? 1 : 0;
+}
+
+extern "C" int native_ufs_store_read(uint64_t rel, uint32_t count, void *dst)
+{
+	NativeUfs *ufs = __atomic_load_n(&gUfsInstance, __ATOMIC_ACQUIRE);
+	return (ufs && ufs->storeRead(rel, count, dst)) ? 1 : 0;
+}
+
+struct NativeUfsStoreRun { uint64_t rel; uint32_t blocks; void *dst; };
+extern "C" int native_ufs_store_readv(const NativeUfsStoreRun *runs, uint32_t count)
+{
+	NativeUfs *ufs = __atomic_load_n(&gUfsInstance, __ATOMIC_ACQUIRE);
+	if (!ufs || !runs || count == 0U) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < count; ++i) {
+		if (!ufs->storeRead(runs[i].rel, runs[i].blocks, runs[i].dst)) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+extern "C" int native_ufs_store_write(uint64_t rel, uint32_t count, const void *src)
+{
+	NativeUfs *ufs = __atomic_load_n(&gUfsInstance, __ATOMIC_ACQUIRE);
+	return (ufs && ufs->storeWrite(rel, count, src, true)) ? 1 : 0;
+}
+
+extern "C" int native_ufs_store_write_cached(uint64_t rel, uint32_t count, const void *src)
+{
+	NativeUfs *ufs = __atomic_load_n(&gUfsInstance, __ATOMIC_ACQUIRE);
+	return (ufs && ufs->storeWrite(rel, count, src, false)) ? 1 : 0;
+}
+
+extern "C" int native_ufs_store_sync(void)
+{
+	NativeUfs *ufs = __atomic_load_n(&gUfsInstance, __ATOMIC_ACQUIRE);
+	return (ufs && ufs->storeSync()) ? 1 : 0;
+}
+
+extern "C" unsigned native_ufs_store_gpt_check(void)
+{
+	NativeUfs *ufs = __atomic_load_n(&gUfsInstance, __ATOMIC_ACQUIRE);
+	return ufs ? ufs->storeGptCheck() : 0xFFU;
+}
+
 extern "C" int mtk_data_device_path(char *out, size_t size)
 {
 	if (out == nullptr || size < 8) {
@@ -988,49 +1327,58 @@ extern "C" int mtk_data_device_path(char *out, size_t size)
 	out[0] = '\0';
 
 	IOLog("MtkUfs: waiting for RamBlock Data volume\n");
-	for (unsigned attempt = 0; attempt < 150U; ++attempt) {
-		OSDictionary *matching = IOService::serviceMatching("IOMedia");
-		OSIterator *it = matching ? IOService::getMatchingServices(matching) : nullptr;
-		if (matching != nullptr) {
-			matching->release();
+	for (unsigned attempt = 0; attempt < 750U; ++attempt) {
+		if (&native_ram_block_volume_device) {
+			dev_t dev = static_cast<dev_t>(-1);
+			if (native_ram_block_volume_device(kDataVolumeUuid, &dev, out, size) != 0) {
+				IOLog("MtkUfs: RamBlock Data volume ready at %s (uuid=%s)\n", out, kDataVolumeUuid);
+				return 0;
+			}
 		}
-		if (it != nullptr) {
-			while (OSObject *obj = it->getNextObject()) {
-				IOService *media = OSDynamicCast(IOService, obj);
-				if (media == nullptr) {
-					continue;
-				}
-				bool onRam = false;
-				unsigned depth = 0;
-				for (IOService *p = media; p != nullptr && depth++ < 64U; p = p->getProvider()) {
-					if (p->metaCast("NativeRamBlock") != nullptr) {
-						onRam = true;
-						break;
+		if (attempt >= 50U) {
+			OSDictionary *matching = IOService::serviceMatching("IOMedia");
+			OSIterator *it = matching ? IOService::getMatchingServices(matching) : nullptr;
+			if (matching != nullptr) {
+				matching->release();
+			}
+			if (it != nullptr) {
+				while (OSObject *obj = it->getNextObject()) {
+					IOService *media = OSDynamicCast(IOService, obj);
+					if (media == nullptr) {
+						continue;
+					}
+					bool onRam = false;
+					unsigned depth = 0;
+					for (IOService *p = media; p != nullptr && depth++ < 64U; p = p->getProvider()) {
+						if (p->metaCast("NativeRamBlock") != nullptr) {
+							onRam = true;
+							break;
+						}
+					}
+					if (!onRam) {
+						continue;
+					}
+					OSString *bsd = OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey));
+					if (bsd == nullptr || bsd->getCStringNoCopy() == nullptr || bsd->getLength() == 0) {
+						continue;
+					}
+					const char *entryName = media->getName();
+					OSString *propName = OSDynamicCast(OSString, media->getProperty("Name"));
+					const char *volName = (propName && propName->getCStringNoCopy()) ? propName->getCStringNoCopy() : "";
+					bool isData = (entryName != nullptr && strcmp(entryName, "Data") == 0) ||
+					              (strcmp(volName, "Data") == 0);
+					if (isData) {
+						snprintf(out, size, "/dev/%s", bsd->getCStringNoCopy());
+						IOLog("MtkUfs: RamBlock Data volume ready at %s (name=%s)\n",
+						      out, entryName ? entryName : volName);
+						it->release();
+						return 0;
 					}
 				}
-				if (!onRam) {
-					continue;
-				}
-				OSString *bsd = OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey));
-				if (bsd == nullptr || bsd->getCStringNoCopy() == nullptr || bsd->getLength() == 0) {
-					continue;
-				}
-				const char *entryName = media->getName();
-				OSString *propName = OSDynamicCast(OSString, media->getProperty("Name"));
-				const char *volName = (propName && propName->getCStringNoCopy()) ? propName->getCStringNoCopy() : "";
-				bool isData = (entryName != nullptr && strcmp(entryName, "Data") == 0) ||
-				              (strcmp(volName, "Data") == 0);
-				if (isData) {
-					snprintf(out, size, "/dev/%s", bsd->getCStringNoCopy());
-					IOLog("MtkUfs: RamBlock Data volume ready at %s (name=%s)\n",
-					      out, entryName ? entryName : volName);
-					it->release();
-					return 0;
-				}
+				it->release();
 			}
-			it->release();
 		}
-		IOSleep(100);
+		IOSleep(20);
 	}
 	IOLog("MtkUfs: RamBlock Data volume did not appear within 15s\n");
 	return -1;

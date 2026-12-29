@@ -38,6 +38,7 @@ extern void mt6896_console_pause(void);
 extern void mt6896_dsi_present_external(bool force);
 extern void native_hid_input_probe_async(void);
 extern void pjh110_usb_serial_probe_async(void);
+extern void mtk_mali_probe(void);
 
 // Late-staged C++ static initializers (globalized via llvm-objcopy)
 extern void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
@@ -156,6 +157,19 @@ volatile uint32_t native_aks_opens = 0;
 volatile uint32_t native_aks_calls = 0;
 volatile uint32_t mt6896_cpufreq_est_mhz[4] = { 0, 0, 0, 0 };
 volatile uint32_t mt6896_cpufreq_req_khz[3] = { 0, 0, 0 };
+volatile uint32_t native_legacy_present_frames = 0;
+volatile uint32_t native_legacy_present_black_frames = 0;
+volatile uint32_t native_legacy_present_last_nz = 0;
+
+void native_legacy_present_note(uint32_t samples, uint32_t nonblack)
+{
+	if (samples == 0u) return;
+	__atomic_add_fetch(&native_legacy_present_frames, 1U, __ATOMIC_RELAXED);
+	if (nonblack == 0u) {
+		__atomic_add_fetch(&native_legacy_present_black_frames, 1U, __ATOMIC_RELAXED);
+	}
+	__atomic_store_n(&native_legacy_present_last_nz, nonblack, __ATOMIC_RELAXED);
+}
 
 // ---------------------------------------------------------------------------
 // MT6896 3-Cluster CPUFreq Max-OPP Unlock (verified on PJH110 hardware)
@@ -785,6 +799,7 @@ void native_legacy_display_late_probe(void)
 					OSSafeReleaseNULL(memory);
 					IOLog("MtkDisplay: published NativeLegacyDisplay stage=10 (%lux%lu @ 0x%lx)\n",
 					      video.v_width, video.v_height, video.v_baseAddr);
+					mtk_mali_probe();
 					return;
 				}
 			}
@@ -818,14 +833,7 @@ void native_legacy_display_late_probe(void)
 
 // NativeRamBlock optional weak_import hooks
 __attribute__((weak)) bool ml_static_mfree_prepare(vm_offset_t, vm_size_t) { return false; }
-__attribute__((weak)) unsigned native_ufs_store_mode(void) { return 0; }
-__attribute__((weak)) int native_ufs_store_open(uint64_t, uint64_t *, const char **) { return 0; }
-__attribute__((weak)) int native_ufs_store_read(uint64_t, uint32_t, void *) { return 0; }
-__attribute__((weak)) int native_ufs_store_readv(const void *, uint32_t) { return 0; }
-__attribute__((weak)) int native_ufs_store_write(uint64_t, uint32_t, const void *) { return 0; }
-__attribute__((weak)) int native_ufs_store_write_cached(uint64_t, uint32_t, const void *) { return 0; }
-__attribute__((weak)) int native_ufs_store_sync(void) { return 0; }
-__attribute__((weak)) unsigned native_ufs_store_gpt_check(void) { return 0; }
+// native_ufs_store_* hooks are now implemented directly in MtkUfs/NativeUfs.cpp.
 
 // NativeKeyStoreEvents optional weak_import hooks
 __attribute__((weak)) int native_aks_per_user_not_found(void) { return 0; }
@@ -870,5 +878,6 @@ __attribute__((weak)) bool sheng_display_standby_mmio_ready(void) { return true;
 __attribute__((weak)) bool sheng_display_standby_wait_awake(void) { return true; }
 __attribute__((weak)) uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
 __attribute__((weak)) volatile uint32_t native_ufs_dpu_state = 0;
+__attribute__((weak)) void mtk_mali_probe(void) {}
 
 } // extern "C"
