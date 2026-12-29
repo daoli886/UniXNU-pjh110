@@ -126,13 +126,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--unixnu", type=Path, required=True, help="Path to UniXNU core checkout")
-    parser.add_argument("--size-mib", type=int, default=512, help="Logical APFS volume size in MiB (<= 2048)")
+    parser.add_argument("--size-mib", type=int, default=4096, help="Logical APFS volume size in MiB (<= 8192)")
     parser.add_argument("--build", default="20H392")
     parser.add_argument("--version", default="16.7.16")
     args = parser.parse_args()
 
-    if not 32 <= args.size_mib <= 2048:
-        parser.error("--size-mib must be between 32 and 2048 for volatile RamSparseDisk")
+    if not 32 <= args.size_mib <= 8192:
+        parser.error("--size-mib must be between 32 and 8192")
 
     sys.path.insert(0, str(args.unixnu / "drivers/DarwinBoot/Test"))
     import packed_ramdisk

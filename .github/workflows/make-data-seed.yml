@@ -1,0 +1,63 @@
+name: Build PJH110 APFS Data Seed
+
+on:
+  workflow_dispatch:
+    inputs:
+      size_mib:
+        description: "Logical APFS Data volume size in MiB (32..8192)"
+        type: string
+        default: "4096"
+      build:
+        description: "iOS build number"
+        type: string
+        default: "20H392"
+      version:
+        description: "iOS version"
+        type: string
+        default: "16.7.16"
+      unixnu_ref:
+        description: "UniXNU/UniXNU git ref for packed_ramdisk.py"
+        type: string
+        default: "ccd2dc1b4e25d518e007812f39ce375164c8cebe"
+
+permissions:
+  contents: read
+
+jobs:
+  make-data-seed:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - name: Checkout UniXNU-pjh110
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Checkout UniXNU packed_ramdisk helper
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref || 'ccd2dc1b4e25d518e007812f39ce375164c8cebe' }}
+          path: UniXNU
+          sparse-checkout: |
+            drivers/DarwinBoot/Test
+
+      - name: Generate packed APFS Data seed
+        run: |
+          python3 device/scripts/make-pjh110-data-seed.py \
+            out/scratch-data.img \
+            --unixnu UniXNU \
+            --size-mib "${{ inputs.size_mib || '4096' }}" \
+            --build "${{ inputs.build || '20H392' }}" \
+            --version "${{ inputs.version || '16.7.16' }}" | tee out/seed-info.txt
+          ls -lh out/scratch-data.img
+          shasum -a 256 out/scratch-data.img | tee -a out/seed-info.txt
+
+      - name: Upload Data seed artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pjh110-data-seed-${{ inputs.size_mib || '4096' }}m
+          path: |
+            out/scratch-data.img
+            out/seed-info.txt
+          retention-days: 7
