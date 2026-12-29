@@ -1,0 +1,211 @@
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -6459,17 +6459,203 @@
+ }
+ } /* extern "C" */
+ 
++static inline uint32_t
++pjh110_rd32(const uint8_t *buf, size_t off)
++{
++	uint32_t v = 0;
++	memcpy(&v, buf + off, sizeof(v));
++	return v;
++}
++
++static inline uint64_t
++pjh110_rd64(const uint8_t *buf, size_t off)
++{
++	uint64_t v = 0;
++	memcpy(&v, buf + off, sizeof(v));
++	return v;
++}
++
++static inline void
++pjh110_wr32(uint8_t *buf, size_t off, uint32_t v)
++{
++	memcpy(buf + off, &v, sizeof(v));
++}
++
++static inline void
++pjh110_wr64(uint8_t *buf, size_t off, uint64_t v)
++{
++	memcpy(buf + off, &v, sizeof(v));
++}
++
++static void
++pjh110_convert_iosurface_info_21h_to_20h(uint8_t *out20, const uint8_t *in21)
++{
++	bzero(out20, 0xa68U);
++	/* Header: 21H461 (136 B) -> 20H392 (104 B). */
++	memcpy(out20 + 0x00U, in21 + 0x00U, 24U);
++	pjh110_wr32(out20, 0x18U, pjh110_rd32(in21, 0x18U));
++	pjh110_wr32(out20, 0x1cU, (uint32_t)pjh110_rd64(in21, 0x20U));
++	pjh110_wr32(out20, 0x20U, (uint32_t)pjh110_rd64(in21, 0x28U));
++	pjh110_wr32(out20, 0x24U, (uint32_t)pjh110_rd64(in21, 0x30U));
++	pjh110_wr32(out20, 0x28U, (uint32_t)pjh110_rd64(in21, 0x38U));
++	pjh110_wr32(out20, 0x2cU, (uint32_t)pjh110_rd64(in21, 0x40U));
++	pjh110_wr32(out20, 0x30U, pjh110_rd32(in21, 0x48U));
++	pjh110_wr32(out20, 0x34U, (uint32_t)pjh110_rd64(in21, 0x50U));
++	pjh110_wr32(out20, 0x38U, pjh110_rd32(in21, 0x58U));
++	pjh110_wr32(out20, 0x3cU, pjh110_rd32(in21, 0x5cU));
++	pjh110_wr32(out20, 0x40U, pjh110_rd32(in21, 0x60U));
++	pjh110_wr32(out20, 0x44U, pjh110_rd32(in21, 0x64U));
++	pjh110_wr32(out20, 0x48U, pjh110_rd32(in21, 0x68U));
++	out20[0x4cU] = in21[0x6cU];
++	out20[0x4dU] = in21[0x6dU];
++	pjh110_wr32(out20, 0x50U, pjh110_rd32(in21, 0x70U));
++	pjh110_wr32(out20, 0x54U, pjh110_rd32(in21, 0x74U));
++	pjh110_wr64(out20, 0x58U, pjh110_rd64(in21, 0x78U));
++	pjh110_wr64(out20, 0x60U, pjh110_rd64(in21, 0x80U));
++	/* Up to 20 planes: 21H461 (152 B/plane @ 0x88) -> 20H392 (128 B/plane @ 0x68). */
++	for (unsigned i = 0; i < 20U; ++i) {
++		const uint8_t *sp = in21 + 0x88U + (size_t)i * 152U;
++		uint8_t *dp = out20 + 0x68U + (size_t)i * 128U;
++		pjh110_wr32(dp, 0x00U, (uint32_t)pjh110_rd64(sp, 0x00U));
++		pjh110_wr32(dp, 0x04U, (uint32_t)pjh110_rd64(sp, 0x08U));
++		pjh110_wr32(dp, 0x08U, (uint32_t)pjh110_rd64(sp, 0x10U));
++		pjh110_wr32(dp, 0x0cU, (uint32_t)pjh110_rd64(sp, 0x18U));
++		pjh110_wr32(dp, 0x10U, (uint32_t)pjh110_rd64(sp, 0x20U));
++		pjh110_wr32(dp, 0x14U, (uint32_t)pjh110_rd64(sp, 0x28U));
++		memcpy(dp + 0x18U, sp + 0x30U, 4U);
++		memcpy(dp + 0x1cU, sp + 0x34U, 100U);
++	}
++}
++
++static IOReturn
++pjh110_uc_call_bridged(IOUserClient *self, bool is_uc2022, uint32_t selector,
++    IOExternalMethodArguments *args)
++{
++	const OSMetaClass *mc = self ? self->getMetaClass() : NULL;
++	const char *cls = mc ? mc->getClassName() : NULL;
++	IOReturn ret;
++
++	if (is_uc2022 && cls && args && strcmp(cls, "IOSurfaceRootUserClient") == 0) {
++		bool is_surface_info_sel = (selector == 0U || selector == 2U ||
++		    selector == 4U || selector == 6U || selector == 7U || selector == 34U);
++		if (is_surface_info_sel && args->structureOutput &&
++		    !args->structureOutputDescriptor && args->structureOutputSize == 0xa68U) {
++			uint8_t *buf21 = (uint8_t *)IOMallocZeroData(0xc68U);
++			if (!buf21) {
++				return kIOReturnNoMemory;
++			}
++			IOExternalMethodArguments adj = *args;
++			adj.structureOutput = buf21;
++			adj.structureOutputSize = 0xc68U;
++			ret = ((IOUserClient2022 *)self)->externalMethod(selector,
++			    (IOExternalMethodArgumentsOpaque *)&adj);
++			if (ret == kIOReturnSuccess) {
++				uint8_t *out20 = (uint8_t *)args->structureOutput;
++				pjh110_convert_iosurface_info_21h_to_20h(out20, buf21);
++				args->structureOutputSize = 0xa68U;
++			}
++			IOFreeData(buf21, 0xc68U);
++			return ret;
++		}
++		if (selector == 13U && args->structureOutput &&
++		    !args->structureOutputDescriptor && args->structureOutputSize == 0x18U) {
++			uint8_t buf21[40];
++			bzero(buf21, sizeof(buf21));
++			IOExternalMethodArguments adj = *args;
++			adj.structureOutput = buf21;
++			adj.structureOutputSize = 0x28U;
++			ret = ((IOUserClient2022 *)self)->externalMethod(selector,
++			    (IOExternalMethodArgumentsOpaque *)&adj);
++			if (ret == kIOReturnSuccess) {
++				uint8_t *out20 = (uint8_t *)args->structureOutput;
++				bzero(out20, 0x18U);
++				memcpy(out20 + 0U, buf21 + 0U, 8U);
++				pjh110_wr32(out20, 8U, (uint32_t)pjh110_rd64(buf21, 8U));
++				pjh110_wr32(out20, 12U, (uint32_t)pjh110_rd64(buf21, 16U));
++				pjh110_wr32(out20, 16U, (uint32_t)pjh110_rd64(buf21, 24U));
++				out20[20U] = buf21[32U];
++				memcpy(out20 + 22U, buf21 + 34U, 2U);
++				args->structureOutputSize = 0x18U;
++			}
++			return ret;
++		}
++		if (selector == 36U && args->scalarInputCount == 0U &&
++		    args->scalarOutputCount == 2U) {
++			uint64_t zeroIn = 0;
++			IOExternalMethodArguments adj = *args;
++			adj.scalarInput = &zeroIn;
++			adj.scalarInputCount = 1U;
++			ret = ((IOUserClient2022 *)self)->externalMethod(selector,
++			    (IOExternalMethodArgumentsOpaque *)&adj);
++			args->scalarOutputCount = adj.scalarOutputCount;
++			return ret;
++		}
++		if (selector == 38U && args->scalarInputCount == 1U &&
++		    args->scalarOutputCount == 3U && args->scalarOutput) {
++			uint64_t tmpOut[4] = { 0, 0, 0, 0 };
++			IOExternalMethodArguments adj = *args;
++			adj.scalarOutput = tmpOut;
++			adj.scalarOutputCount = 4U;
++			ret = ((IOUserClient2022 *)self)->externalMethod(selector,
++			    (IOExternalMethodArgumentsOpaque *)&adj);
++			if (ret == kIOReturnSuccess) {
++				memcpy(args->scalarOutput, tmpOut, 3U * sizeof(uint64_t));
++				args->scalarOutputCount = 3U;
++			}
++			return ret;
++		}
++	} else if (!is_uc2022 && cls && args &&
++	    strcmp(cls, "IOMobileFramebufferUserClient") == 0) {
++		if (selector == 5U && args->structureInput &&
++		    !args->structureInputDescriptor && args->structureInputSize == 1132U) {
++			uint8_t *converted = (uint8_t *)IOMallocZeroData(1288U);
++			if (!converted) {
++				return kIOReturnNoMemory;
++			}
++			const uint8_t *source = (const uint8_t *)args->structureInput;
++			/* 0x000..0x03f unchanged; 0x040..0x25f +0x48; 0x260..0x2e5 +0x6c;
++			 * entitlement 0x36f -> 0x3e7; tail 0x467..0x46b +0x9c. */
++			memcpy(converted, source, 0x40U);
++			memcpy(converted + 0x88U, source + 0x40U, 0x220U);
++			memcpy(converted + 0x2ccU, source + 0x260U, 0x86U);
++			converted[0x3e7U] = source[0x36fU];
++			memcpy(converted + 0x503U, source + 0x467U, 5U);
++			IOExternalMethodArguments adj = *args;
++			adj.structureInput = converted;
++			adj.structureInputSize = 1288U;
++			ret = self->externalMethod(selector, &adj);
++			IOFreeData(converted, 1288U);
++			return ret;
++		}
++		if (selector == 74U && args->scalarInputCount == 1U &&
++		    args->scalarOutputCount == 1U && args->scalarOutput &&
++		    args->structureOutputSize == 64U) {
++			uint64_t tmpOut[2] = { 0, 0 };
++			IOExternalMethodArguments adj = *args;
++			adj.scalarOutput = tmpOut;
++			adj.scalarOutputCount = 2U;
++			ret = self->externalMethod(selector, &adj);
++			args->scalarOutput[0] = tmpOut[0];
++			args->scalarOutputCount = 1U;
++			args->structureOutputSize = adj.structureOutputSize;
++			return ret;
++		}
++	}
++
++	if (is_uc2022) {
++		return ((IOUserClient2022 *)self)->externalMethod(selector,
++		    (IOExternalMethodArgumentsOpaque *)args);
++	}
++	return self->externalMethod(selector, args);
++}
++
+ IOReturn
+ IOUserClient::callExternalMethod(uint32_t selector, IOExternalMethodArguments * args)
+ {
+ 	IOReturn ret;
+ 
+ 	ipcEnter(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
+-	if (uc2022) {
+-		ret = ((IOUserClient2022 *) this)->externalMethod(selector, (IOExternalMethodArgumentsOpaque *) args);
+-	} else {
+-		ret = externalMethod(selector, args);
+-	}
++	ret = pjh110_uc_call_bridged(this, uc2022, selector, args);
+ 	ipcExit(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
+ 
+ 	return ret;

@@ -9,6 +9,7 @@ mt6896-wdt-disable.patch
 mt6896-smp-diag.patch
 mt6896-systemos-mount.patch
 mt6896-systemos-preboot.patch
+mt6896-ios16-uc-abi-bridge.patch
 # Disabled after run 56 verified full 8-core smp=1 (TLBI-BRIDGE mask=0xff,
 # 0 MTK_CS_VIOL / 0 N4K mismatch / 0 CODE SIGNING rejects across 300 s):
 # remove verbose pid-1 syscall and code-signing diagnostic log spam.
